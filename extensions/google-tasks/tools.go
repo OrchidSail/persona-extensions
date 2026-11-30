@@ -25,9 +25,7 @@ func schema(properties map[string]any, required ...string) map[string]any {
 	return out
 }
 
-// readTools are exposed via connector.tools.list / connector.tools.call (direct execution without Hub gate card).
-// Routine reversible task writes (create, update, complete) run directly here on user chat instructions;
-// manifest.agent_tools restricts coding agents to read-only list tools.
+// readTools are exposed via connector.tools.list / connector.tools.call (strictly read-only).
 var readTools = []toolDef{
 	{
 		Name:        "gtasks_list",
@@ -41,6 +39,11 @@ var readTools = []toolDef{
 			"limit":       map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "default": 30, "description": "Max tasks to return."},
 		}),
 	},
+}
+
+// actionTools are exposed via connector.actions.list / actions.describe / actions.do (gated through Hub write confirmation
+// with persistent request_id receipts). Permanent deletion additionally stays in manifest confirm_always.
+var actionTools = []toolDef{
 	{
 		Name:        "gtasks_create",
 		Description: "Create a Google Task. Due is date-only (YYYY-MM-DD).",
@@ -76,11 +79,6 @@ var readTools = []toolDef{
 			"completed":   map[string]any{"type": "boolean", "default": true, "description": "true to complete, false to reopen."},
 		}, "task_id"),
 	},
-}
-
-// actionTools are exposed via connector.actions.list / actions.describe / actions.do (gated through Hub confirmation).
-// Only irreversible permanent deletion remains here with confirm_always.
-var actionTools = []toolDef{
 	{
 		Name:        "gtasks_delete",
 		Description: "Delete a Google Task permanently.",
@@ -91,9 +89,9 @@ var actionTools = []toolDef{
 	},
 }
 
-func isDirectWriteTool(name string) bool {
+func isWriteAction(name string) bool {
 	switch name {
-	case "gtasks_create", "gtasks_update", "gtasks_complete":
+	case "gtasks_create", "gtasks_update", "gtasks_complete", "gtasks_delete":
 		return true
 	default:
 		return false

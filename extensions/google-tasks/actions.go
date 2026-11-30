@@ -143,6 +143,69 @@ type deleteArgs struct {
 func (a *app) describe(name string, raw json.RawMessage) (map[string]any, error) {
 	defList := a.defaultListID()
 	switch name {
+	case "gtasks_create":
+		var in createArgs
+		if err := decode(raw, &in); err != nil {
+			return nil, err
+		}
+		body, listID, err := in.validate(defList)
+		if err != nil {
+			return nil, err
+		}
+		msg := fmt.Sprintf("将在清单 %s 创建任务：%s", listID, body["title"].(string))
+		if due := strings.TrimSpace(in.Due); due != "" {
+			msg += fmt.Sprintf("（截止 %s）", due)
+		}
+		return map[string]any{
+			"title": "创建 Google Task",
+			"body":  msg,
+		}, nil
+	case "gtasks_update":
+		var in updateArgs
+		if err := decode(raw, &in); err != nil {
+			return nil, err
+		}
+		_, listID, hasMove, err := in.validate(defList)
+		if err != nil {
+			return nil, err
+		}
+		action := "更新"
+		if hasMove {
+			action = "更新并移动"
+		}
+		return map[string]any{
+			"title": "更新 Google Task",
+			"body":  fmt.Sprintf("将%s清单 %s 中的任务 %s", action, listID, in.TaskID),
+		}, nil
+	case "gtasks_complete":
+		var in completeArgs
+		if err := decode(raw, &in); err != nil {
+			return nil, err
+		}
+		if err := validID(in.TaskID); err != nil {
+			return nil, err
+		}
+		listID := strings.TrimSpace(in.TaskListID)
+		if listID == "" {
+			listID = defList
+		}
+		if err := validID(listID); err != nil {
+			return nil, err
+		}
+		done := true
+		if in.Completed != nil {
+			done = *in.Completed
+		}
+		if done {
+			return map[string]any{
+				"title": "完成 Google Task",
+				"body":  fmt.Sprintf("将清单 %s 中的任务 %s 标记为已完成", listID, in.TaskID),
+			}, nil
+		}
+		return map[string]any{
+			"title": "重新打开 Google Task",
+			"body":  fmt.Sprintf("将清单 %s 中的任务 %s 重新标记为未完成", listID, in.TaskID),
+		}, nil
 	case "gtasks_delete":
 		var in deleteArgs
 		if err := decode(raw, &in); err != nil {
@@ -167,39 +230,48 @@ func (a *app) describe(name string, raw json.RawMessage) (map[string]any, error)
 	}
 }
 
-func (a *app) callDirectWrite(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+func (a *app) doAction(ctx context.Context, requestID, name string, raw json.RawMessage) (map[string]any, error) {
 	defList := a.defaultListID()
-	var text string
-	var err error
+	var key string
+	var fn func() (string, error)
 
 	switch name {
 	case "gtasks_create":
 		var in createArgs
-		if err = decode(raw, &in); err != nil {
-			return "", err
+		if err := decode(raw, &in); err != nil {
+			return nil, err
 		}
-		body, listID, verr := in.validate(defList)
-		if verr != nil {
-			return "", verr
+		body, listID, err := in.validate(defList)
+		if err != nil {
+			return nil, err
 		}
-		item, cerr := a.client.createTask(ctx, listID, body, in.Parent, "")
-		if cerr != nil {
-			a.record(cerr)
-			return "", cerr
+		keyBytes, _ := json.Marshal(map[string]any{
+			"action": name,
+			"list":   listID,
+			"body":   body,
+			"parent": strings.TrimSpace(in.Parent),
+		})
+		key = string(keyBytes)
+		fn = func() (string, error) {
+			item, cerr := a.client.createTask(ctx, listID, body, in.Parent, "")
+			if cerr != nil {
+				a.record(cerr)
+				return "", cerr
+			}
+			if item.ID == "" {
+				return "", errors.New("Google Tasks returned no task ID")
+			}
+			a.noteLocallyCreatedTask(item)
+			return fmt.Sprintf("Created Google Task %s: %s", item.ID, item.Title), nil
 		}
-		if item.ID == "" {
-			return "", errors.New("Google Tasks returned no task ID")
-		}
-		a.noteLocallyCreatedTask(item)
-		text = fmt.Sprintf("Created Google Task %s: %s", item.ID, item.Title)
 	case "gtasks_update":
 		var in updateArgs
-		if err = decode(raw, &in); err != nil {
-			return "", err
+		if err := decode(raw, &in); err != nil {
+			return nil, err
 		}
-		patch, listID, hasMove, verr := in.validate(defList)
-		if verr != nil {
-			return "", verr
+		patch, listID, hasMove, err := in.validate(defList)
+		if err != nil {
+			return nil, err
 		}
 		parent, prev, dest := "", "", ""
 		if in.Parent != nil {
@@ -211,74 +283,82 @@ func (a *app) callDirectWrite(ctx context.Context, name string, raw json.RawMess
 		if in.DestinationTaskList != nil {
 			dest = *in.DestinationTaskList
 		}
-		var item task
-		if len(patch) > 0 {
-			item, err = a.client.patchTask(ctx, listID, in.TaskID, patch)
-			if err != nil {
-				a.record(err)
-				return "", err
+		keyBytes, _ := json.Marshal(map[string]any{
+			"action":      name,
+			"list":        listID,
+			"id":          in.TaskID,
+			"patch":       patch,
+			"parent":      parent,
+			"previous":    prev,
+			"destination": dest,
+		})
+		key = string(keyBytes)
+		fn = func() (string, error) {
+			var item task
+			patched := false
+			if len(patch) > 0 {
+				var perr error
+				item, perr = a.client.patchTask(ctx, listID, in.TaskID, patch)
+				if perr != nil {
+					a.record(perr)
+					return "", perr
+				}
+				patched = true
 			}
-		}
-		if hasMove {
-			item, err = a.client.moveTask(ctx, listID, in.TaskID, parent, prev, dest)
-			if err != nil {
-				a.record(err)
-				return "", err
+			if hasMove {
+				moved, merr := a.client.moveTask(ctx, listID, in.TaskID, parent, prev, dest)
+				if merr != nil {
+					a.record(merr)
+					if patched {
+						return "", fmt.Errorf("partial update: patched Google Task %s (%s), but move failed: %w", item.ID, item.Title, merr)
+					}
+					return "", merr
+				}
+				item = moved
 			}
+			return fmt.Sprintf("Updated Google Task %s: %s", item.ID, item.Title), nil
 		}
-		text = fmt.Sprintf("Updated Google Task %s: %s", item.ID, item.Title)
 	case "gtasks_complete":
 		var in completeArgs
-		if err = decode(raw, &in); err != nil {
-			return "", err
+		if err := decode(raw, &in); err != nil {
+			return nil, err
 		}
-		if err = validID(in.TaskID); err != nil {
-			return "", err
+		if err := validID(in.TaskID); err != nil {
+			return nil, err
 		}
 		listID := strings.TrimSpace(in.TaskListID)
 		if listID == "" {
 			listID = defList
 		}
-		if err = validID(listID); err != nil {
-			return "", err
+		if err := validID(listID); err != nil {
+			return nil, err
 		}
 		done := true
 		if in.Completed != nil {
 			done = *in.Completed
 		}
-		patch := map[string]any{"status": "completed"}
-		if !done {
-			patch = map[string]any{"status": "needsAction", "completed": nil}
+		keyBytes, _ := json.Marshal(map[string]any{
+			"action":    name,
+			"list":      listID,
+			"id":        in.TaskID,
+			"completed": done,
+		})
+		key = string(keyBytes)
+		fn = func() (string, error) {
+			patch := map[string]any{"status": "completed"}
+			if !done {
+				patch = map[string]any{"status": "needsAction", "completed": nil}
+			}
+			item, perr := a.client.patchTask(ctx, listID, in.TaskID, patch)
+			if perr != nil {
+				a.record(perr)
+				return "", perr
+			}
+			if done {
+				return fmt.Sprintf("Completed Google Task %s: %s", item.ID, item.Title), nil
+			}
+			return fmt.Sprintf("Reopened Google Task %s: %s", item.ID, item.Title), nil
 		}
-		item, perr := a.client.patchTask(ctx, listID, in.TaskID, patch)
-		if perr != nil {
-			a.record(perr)
-			return "", perr
-		}
-		if done {
-			text = fmt.Sprintf("Completed Google Task %s: %s", item.ID, item.Title)
-		} else {
-			text = fmt.Sprintf("Reopened Google Task %s: %s", item.ID, item.Title)
-		}
-	case "gtasks_delete":
-		return "", errors.New("gtasks_delete is irreversible and requires confirmation via actions.do")
-	default:
-		return "", fmt.Errorf("unknown tool %q", name)
-	}
-
-	a.record(nil)
-	if a.hub != nil {
-		_ = a.hub.Invalidate(pageUI)
-	}
-	return text, nil
-}
-
-func (a *app) doAction(ctx context.Context, requestID, name string, raw json.RawMessage) (map[string]any, error) {
-	defList := a.defaultListID()
-	var key string
-	var fn func() (string, error)
-
-	switch name {
 	case "gtasks_delete":
 		var in deleteArgs
 		if err := decode(raw, &in); err != nil {
@@ -297,8 +377,9 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 		keyBytes, _ := json.Marshal(map[string]any{"action": name, "list": listID, "id": in.TaskID})
 		key = string(keyBytes)
 		fn = func() (string, error) {
-			if err := a.client.deleteTask(ctx, listID, in.TaskID); err != nil {
-				return "", err
+			if derr := a.client.deleteTask(ctx, listID, in.TaskID); derr != nil {
+				a.record(derr)
+				return "", derr
 			}
 			return fmt.Sprintf("Deleted Google Task %s from list %s", in.TaskID, listID), nil
 		}

@@ -106,7 +106,7 @@ func calendarDaysBetween(fromYYYYMMDD, toYYYYMMDD string) (int, bool) {
 
 // fetchOpenTasksAcrossLists performs a bounded read-only fetch of open tasks across up to
 // maxTaskListsToScan lists using bounded concurrency so Hub routine deadlines are respected.
-func (a *app) fetchOpenTasksAcrossLists(ctx context.Context, useCache bool) ([]taskList, []task, error) {
+func (a *app) fetchOpenTasksAcrossLists(ctx context.Context, useCache bool) ([]taskList, []task, bool, error) {
 	var (
 		lists []taskList
 		err   error
@@ -118,18 +118,21 @@ func (a *app) fetchOpenTasksAcrossLists(ctx context.Context, useCache bool) ([]t
 		a.record(err)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if len(lists) == 0 {
-		return nil, nil, nil
+		return nil, nil, false, nil
 	}
+	truncated := false
 	if len(lists) > maxTaskListsToScan {
 		lists = lists[:maxTaskListsToScan]
+		truncated = true
 	}
 
 	type listRes struct {
-		items []task
-		err   error
+		items     []task
+		truncated bool
+		err       error
 	}
 	results := make([]listRes, len(lists))
 	sem := make(chan struct{}, 4)
@@ -145,8 +148,8 @@ func (a *app) fetchOpenTasksAcrossLists(ctx context.Context, useCache bool) ([]t
 				results[idx].err = ctx.Err()
 				return
 			}
-			items, lerr := a.client.listTasks(ctx, listID, false, 2)
-			results[idx] = listRes{items: items, err: lerr}
+			items, more, lerr := a.client.listTasksWithMore(ctx, listID, false, 2)
+			results[idx] = listRes{items: items, truncated: more, err: lerr}
 		}(i, l.ID)
 	}
 	wg.Wait()
@@ -155,12 +158,15 @@ func (a *app) fetchOpenTasksAcrossLists(ctx context.Context, useCache bool) ([]t
 	for _, r := range results {
 		if r.err != nil {
 			a.record(r.err)
-			return nil, nil, r.err
+			return nil, nil, false, r.err
+		}
+		if r.truncated {
+			truncated = true
 		}
 		all = append(all, r.items...)
 	}
 	a.record(nil)
-	return lists, all, nil
+	return lists, all, truncated, nil
 }
 
 // collectRoutineFacts implements routine_facts.collect for contribution "tasks".
@@ -192,7 +198,7 @@ func (a *app) collectRoutineFacts(ctx context.Context, req wire.RoutineFactsPara
 		defer cancel()
 	}
 
-	lists, items, err := a.fetchOpenTasksAcrossLists(callCtx, true)
+	lists, items, _, err := a.fetchOpenTasksAcrossLists(callCtx, true)
 	if err != nil {
 		// Gracefully return empty on auth expiry, Tasks API disabled, or transient API issues
 		// so a routine briefing is never broken.

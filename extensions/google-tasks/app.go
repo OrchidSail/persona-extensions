@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -214,18 +215,11 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 	case "tools.list":
 		return map[string]any{"tools": readTools}, nil
 	case "tools.call":
-		if in.Name == "gtasks_delete" {
-			return nil, errors.New("gtasks_delete is irreversible and requires confirmation via actions.do")
+		if isWriteAction(in.Name) {
+			return nil, fmt.Errorf("%s is a write action and requires confirmation via actions.do", in.Name)
 		}
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		if isDirectWriteTool(in.Name) {
-			text, err := a.callDirectWrite(ctx, in.Name, in.Args)
-			if err != nil {
-				return nil, err
-			}
-			return map[string]any{"text": text}, nil
-		}
 		a.mu.RLock()
 		tz := a.timezone
 		a.mu.RUnlock()

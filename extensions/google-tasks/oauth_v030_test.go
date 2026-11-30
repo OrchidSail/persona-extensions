@@ -39,14 +39,14 @@ func TestParseGoogleClientJSON(t *testing.T) {
 		"web": {
 			"client_id": "123456-web.apps.googleusercontent.com",
 			"client_secret": "GOCSPX-SYNTH_WEB_SECRET",
-			"redirect_uris": ["https://example.com/oauth/callback"]
+			"redirect_uris": ["http://127.0.0.1:8080/oauth/callback"]
 		}
 	}`
 	webCreds, err := parseGoogleClientJSON(webRaw)
 	if err != nil {
 		t.Fatalf("parse web: %v", err)
 	}
-	if webCreds.ClientType != "web" || webCreds.RedirectURI != "https://example.com/oauth/callback" || webCreds.AuthURI != defaultAuthURL || webCreds.TokenURI != defaultTokenURL {
+	if webCreds.ClientType != "web" || webCreds.RedirectURI != "http://127.0.0.1:8080/oauth/callback" || webCreds.AuthURI != defaultAuthURL || webCreds.TokenURI != defaultTokenURL {
 		t.Fatalf("unexpected web creds: %+v", webCreds)
 	}
 

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -318,6 +319,7 @@ const (
 	pollNoop          pollOutcome = "noop"
 	pollEmitted       pollOutcome = "emitted"
 	pollEmitBackedOff pollOutcome = "emit_backed_off"
+	pollSaveError     pollOutcome = "save_error"
 )
 
 func (a *app) nowTime() time.Time {
@@ -377,7 +379,7 @@ func (a *app) pollRemindersOnce(ctx context.Context) pollOutcome {
 
 	fetchCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	lists, items, err := a.fetchOpenTasksAcrossLists(fetchCtx, false)
+	lists, items, truncated, err := a.fetchOpenTasksAcrossLists(fetchCtx, false)
 	if err != nil {
 		backoff := cfg.Interval
 		switch {
@@ -430,6 +432,8 @@ func (a *app) pollRemindersOnce(ctx context.Context) pollOutcome {
 		}
 		if len(currentKeys) < maxReminderEntries {
 			currentKeys[k] = knownTaskSnapshot{Due: d, SeenAt: seenAt}
+		} else {
+			truncated = true
 		}
 		if d == "" {
 			continue
@@ -469,19 +473,71 @@ func (a *app) pollRemindersOnce(ctx context.Context) pollOutcome {
 	sortReminderCandidates(newImminent)
 	sortReminderCandidates(dueOrOverdue)
 
+	allowPrune := !truncated
+
 	if len(newImminent) == 0 && len(dueOrOverdue) == 0 {
 		store.mu.Lock()
-		changed := syncKnownAndPruneLocked(&store.state, currentKeys, nil) || !store.state.Initialized
+		changed := syncKnownAndPruneLocked(&store.state, currentKeys, nil, allowPrune) || !store.state.Initialized
 		store.state.Initialized = true
 		store.state.LastPollAt = nowUTC
 		if changed {
-			_ = store.saveLocked()
+			if serr := store.saveLocked(); serr != nil {
+				log.Printf("google-tasks: failed to save reminder state: %v", serr)
+			}
 		}
 		store.mu.Unlock()
 		return pollNoop
 	}
 
-	reminded := make(map[string]reminderCandidate, len(newImminent)+len(dueOrOverdue))
+	// Persist-before-emit: durably record claimed reminder dates BEFORE calling AssistantEvent
+	// so a save failure or mid-flight crash cannot create a duplicate reminder window.
+	allCandidates := make([]reminderCandidate, 0, len(newImminent)+len(dueOrOverdue))
+	allCandidates = append(allCandidates, newImminent...)
+	allCandidates = append(allCandidates, dueOrOverdue...)
+
+	type prevRecState struct {
+		existed bool
+		rec     taskReminderRec
+	}
+	prevRecs := make(map[string]prevRecState, len(allCandidates))
+
+	store.mu.Lock()
+	if store.state.Tasks == nil {
+		store.state.Tasks = map[string]taskReminderRec{}
+	}
+	prevInitialized := store.state.Initialized
+	prevLastPollAt := store.state.LastPollAt
+	for _, c := range allCandidates {
+		rec, ok := store.state.Tasks[c.key]
+		prevRecs[c.key] = prevRecState{existed: ok, rec: rec}
+		if rec.LastDue != "" && rec.LastDue != c.due {
+			rec.ConsecutiveCount = 0
+		}
+		rec.LastRemindedDate = today
+		rec.LastRemindedAt = nowUTC
+		rec.ConsecutiveCount++
+		rec.LastDue = c.due
+		store.state.Tasks[c.key] = rec
+	}
+	store.state.Initialized = true
+	store.state.LastPollAt = nowUTC
+	if serr := store.saveLocked(); serr != nil {
+		for k, prev := range prevRecs {
+			if prev.existed {
+				store.state.Tasks[k] = prev.rec
+			} else {
+				delete(store.state.Tasks, k)
+			}
+		}
+		store.state.Initialized = prevInitialized
+		store.state.LastPollAt = prevLastPollAt
+		store.mu.Unlock()
+		log.Printf("google-tasks: aborting reminder emit because state save failed: %v", serr)
+		return pollSaveError
+	}
+	store.mu.Unlock()
+
+	failedKeys := make(map[string]bool)
 	deferredNew := make(map[string]bool)
 	var emitErr error
 
@@ -493,11 +549,11 @@ func (a *app) pollRemindersOnce(ctx context.Context) pollOutcome {
 		if err != nil {
 			emitErr = err
 			for _, c := range newImminent {
+				failedKeys[c.key] = true
 				deferredNew[c.key] = true
 			}
-		} else {
-			for _, c := range newImminent {
-				reminded[c.key] = c
+			for _, c := range dueOrOverdue {
+				failedKeys[c.key] = true
 			}
 		}
 	}
@@ -509,9 +565,8 @@ func (a *app) pollRemindersOnce(ctx context.Context) pollOutcome {
 		evCancel()
 		if err != nil {
 			emitErr = err
-		} else {
 			for _, c := range dueOrOverdue {
-				reminded[c.key] = c
+				failedKeys[c.key] = true
 			}
 		}
 	}
@@ -519,19 +574,16 @@ func (a *app) pollRemindersOnce(ctx context.Context) pollOutcome {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 
-	for k, c := range reminded {
-		rec := store.state.Tasks[k]
-		if rec.LastDue != "" && rec.LastDue != c.due {
-			rec.ConsecutiveCount = 0
+	for k := range failedKeys {
+		prev := prevRecs[k]
+		if prev.existed {
+			store.state.Tasks[k] = prev.rec
+		} else {
+			delete(store.state.Tasks, k)
 		}
-		rec.LastRemindedDate = today
-		rec.LastRemindedAt = nowUTC
-		rec.ConsecutiveCount++
-		rec.LastDue = c.due
-		store.state.Tasks[k] = rec
 	}
 
-	syncKnownAndPruneLocked(&store.state, currentKeys, deferredNew)
+	syncKnownAndPruneLocked(&store.state, currentKeys, deferredNew, allowPrune)
 	store.state.Initialized = true
 	store.state.LastPollAt = nowUTC
 
@@ -543,17 +595,21 @@ func (a *app) pollRemindersOnce(ctx context.Context) pollOutcome {
 		if !noMainUntil.IsZero() {
 			store.state.NoMainConvBackoff = noMainUntil
 		}
-		_ = store.saveLocked()
+		if serr := store.saveLocked(); serr != nil {
+			log.Printf("google-tasks: failed to save reminder backoff state: %v", serr)
+		}
 		return pollEmitBackedOff
 	}
 
 	store.state.BackoffUntil = time.Time{}
 	store.state.NoMainConvBackoff = time.Time{}
-	_ = store.saveLocked()
+	if serr := store.saveLocked(); serr != nil {
+		log.Printf("google-tasks: failed to save post-emit reminder state: %v", serr)
+	}
 	return pollEmitted
 }
 
-func syncKnownAndPruneLocked(st *reminderState, currentKeys map[string]knownTaskSnapshot, deferKeys map[string]bool) bool {
+func syncKnownAndPruneLocked(st *reminderState, currentKeys map[string]knownTaskSnapshot, deferKeys map[string]bool, allowPrune bool) bool {
 	if st.KnownTasks == nil {
 		st.KnownTasks = map[string]knownTaskSnapshot{}
 	}
@@ -561,16 +617,18 @@ func syncKnownAndPruneLocked(st *reminderState, currentKeys map[string]knownTask
 		st.Tasks = map[string]taskReminderRec{}
 	}
 	changed := false
-	for k := range st.KnownTasks {
-		if _, ok := currentKeys[k]; !ok {
-			delete(st.KnownTasks, k)
-			changed = true
+	if allowPrune {
+		for k := range st.KnownTasks {
+			if _, ok := currentKeys[k]; !ok {
+				delete(st.KnownTasks, k)
+				changed = true
+			}
 		}
-	}
-	for k := range st.Tasks {
-		if _, ok := currentKeys[k]; !ok {
-			delete(st.Tasks, k)
-			changed = true
+		for k := range st.Tasks {
+			if _, ok := currentKeys[k]; !ok {
+				delete(st.Tasks, k)
+				changed = true
+			}
 		}
 	}
 	for k, snap := range currentKeys {

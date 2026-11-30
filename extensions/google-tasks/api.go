@@ -409,6 +409,11 @@ func (c *client) listTaskLists(ctx context.Context) ([]taskList, error) {
 }
 
 func (c *client) listTasks(ctx context.Context, tasklistID string, showCompleted bool, pages int) ([]task, error) {
+	items, _, err := c.listTasksWithMore(ctx, tasklistID, showCompleted, pages)
+	return items, err
+}
+
+func (c *client) listTasksWithMore(ctx context.Context, tasklistID string, showCompleted bool, pages int) ([]task, bool, error) {
 	if tasklistID == "" {
 		tasklistID = "@default"
 	}
@@ -416,6 +421,7 @@ func (c *client) listTasks(ctx context.Context, tasklistID string, showCompleted
 	pageToken := ""
 	seen := map[string]bool{}
 	maxPages := max(1, min(pages, 6))
+	truncated := false
 	for n := 0; n < maxPages; n++ {
 		q := url.Values{"maxResults": {"100"}}
 		if showCompleted {
@@ -433,7 +439,7 @@ func (c *client) listTasks(ctx context.Context, tasklistID string, showCompleted
 		}
 		path := "/lists/" + url.PathEscape(tasklistID) + "/tasks"
 		if err := c.do(ctx, http.MethodGet, path, q, nil, &resp); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		for i := range resp.Items {
 			resp.Items[i].TaskListID = tasklistID
@@ -443,12 +449,15 @@ func (c *client) listTasks(ctx context.Context, tasklistID string, showCompleted
 			break
 		}
 		if seen[resp.NextPageToken] {
-			return nil, errors.New("Google Tasks repeated its pagination token")
+			return nil, false, errors.New("Google Tasks repeated its pagination token")
 		}
 		seen[resp.NextPageToken] = true
 		pageToken = resp.NextPageToken
+		if n == maxPages-1 {
+			truncated = true
+		}
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
 func (c *client) getTask(ctx context.Context, tasklistID, taskID string) (task, error) {

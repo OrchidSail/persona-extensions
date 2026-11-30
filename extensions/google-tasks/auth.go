@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -98,6 +99,49 @@ type rawGoogleClientBlock struct {
 	TokenURI     string   `json:"token_uri"`
 }
 
+func validateGoogleAuthURI(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("JSON 中的 auth_uri 无效（必须为 Google 官方 https://accounts.google.com OAuth 授权端点）")
+	}
+	if !strings.EqualFold(u.Host, "accounts.google.com") {
+		return errors.New("JSON 中的 auth_uri 主机不被允许（仅允许 accounts.google.com）")
+	}
+	if u.Path != "/o/oauth2/auth" && u.Path != "/o/oauth2/v2/auth" {
+		return errors.New("JSON 中的 auth_uri 路径不被允许（仅允许 /o/oauth2/auth 或 /o/oauth2/v2/auth）")
+	}
+	return nil
+}
+
+func validateGoogleTokenURI(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("JSON 中的 token_uri 无效（必须为 Google 官方 https://oauth2.googleapis.com/token 端点）")
+	}
+	if !strings.EqualFold(u.Host, "oauth2.googleapis.com") || u.Path != "/token" {
+		return errors.New("JSON 中的 token_uri 不被允许（仅允许 https://oauth2.googleapis.com/token）")
+	}
+	return nil
+}
+
+func validateGoogleClientRedirectURI(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || u.Host == "" {
+		return errors.New("JSON 中的 redirect_uris 仅允许 Google 桌面端本机回环地址（http://localhost、http://127.0.0.1 或 http://[::1]）")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		return errors.New("JSON 中的 redirect_uris 仅允许本机回环主机（localhost / 127.0.0.1 / ::1），拒绝外部回调地址")
+	}
+	if port := u.Port(); port != "" {
+		p, perr := strconv.Atoi(port)
+		if perr != nil || p < 1 || p > 65535 {
+			return errors.New("JSON 中的 redirect_uris 端口号无效")
+		}
+	}
+	return nil
+}
+
 // parseGoogleClientJSON parses standard Google Auth Platform / GCP OAuth client_secret_*.json
 // supporting both {"installed": {...}} and {"web": {...}} formats.
 // Error messages never echo client_secret or raw secret content.
@@ -144,32 +188,36 @@ func parseGoogleClientJSON(raw string) (oauthClientCreds, error) {
 	}
 
 	redirectURI := defaultRedirectURI
+	hasNonEmptyRedirect := false
+	matchedLoopback := false
 	for _, cand := range blk.RedirectURIs {
 		cand = strings.TrimSpace(cand)
 		if cand == "" {
 			continue
 		}
-		u, err := url.Parse(cand)
-		if err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+		hasNonEmptyRedirect = true
+		if err := validateGoogleClientRedirectURI(cand); err == nil {
 			redirectURI = cand
+			matchedLoopback = true
 			break
 		}
+	}
+	if hasNonEmptyRedirect && !matchedLoopback {
+		return oauthClientCreds{}, errors.New("JSON 中的 redirect_uris 仅允许 Google 桌面端本机回环地址（http://localhost、http://127.0.0.1 或 http://[::1]）")
 	}
 
 	authURI := defaultAuthURL
 	if rawAuth := strings.TrimSpace(blk.AuthURI); rawAuth != "" {
-		u, err := url.Parse(rawAuth)
-		if err != nil || u.Scheme != "https" || u.Host == "" {
-			return oauthClientCreds{}, errors.New("JSON 中的 auth_uri 无效（需为 https 地址）")
+		if err := validateGoogleAuthURI(rawAuth); err != nil {
+			return oauthClientCreds{}, err
 		}
 		authURI = rawAuth
 	}
 
 	tokenURI := defaultTokenURL
 	if rawToken := strings.TrimSpace(blk.TokenURI); rawToken != "" {
-		u, err := url.Parse(rawToken)
-		if err != nil || u.Scheme != "https" || u.Host == "" {
-			return oauthClientCreds{}, errors.New("JSON 中的 token_uri 无效（需为 https 地址）")
+		if err := validateGoogleTokenURI(rawToken); err != nil {
+			return oauthClientCreds{}, err
 		}
 		tokenURI = rawToken
 	}
@@ -554,13 +602,13 @@ func newTokenSource(cfg oauthConfig, httpClient *http.Client) *tokenSource {
 			if isValidGCPProjectID(stored.ProjectID) {
 				cfg.ProjectID = strings.TrimSpace(stored.ProjectID)
 			}
-			if stored.RedirectURI != "" {
+			if stored.RedirectURI != "" && validateGoogleClientRedirectURI(stored.RedirectURI) == nil {
 				cfg.RedirectURI = stored.RedirectURI
 			}
-			if stored.AuthURI != "" {
+			if stored.AuthURI != "" && validateGoogleAuthURI(stored.AuthURI) == nil {
 				cfg.AuthURL = stored.AuthURI
 			}
-			if tokenURLOverride == "" && stored.TokenURI != "" {
+			if tokenURLOverride == "" && stored.TokenURI != "" && validateGoogleTokenURI(stored.TokenURI) == nil {
 				cfg.TokenURL = stored.TokenURI
 			}
 			mode = credModePersonalJSON

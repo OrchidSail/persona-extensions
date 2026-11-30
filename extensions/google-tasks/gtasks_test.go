@@ -295,8 +295,6 @@ func TestAllFiveToolsAndIdempotency(t *testing.T) {
 		t.Fatalf("unexpected gtasks_list output:\n%s", out)
 	}
 
-	// 2. gtasks_create via tools.call (direct write, no gate card)
-	createArgsRaw := json.RawMessage(`{"title":"Read paper","due":"2026-12-01","tasklist_id":"list-a"}`)
 	callToolReq := func(name string, args json.RawMessage) (map[string]any, error) {
 		raw, _ := json.Marshal(map[string]any{"name": name, "args": args})
 		got, err := a.connector(ctx, "tools.call", raw)
@@ -305,23 +303,49 @@ func TestAllFiveToolsAndIdempotency(t *testing.T) {
 		}
 		return got.(map[string]any), nil
 	}
-	res1, err := callToolReq("gtasks_create", createArgsRaw)
+
+	// 2. gtasks_create MUST be rejected via tools.call and succeed via actions.describe + actions.do with idempotency
+	createArgsRaw := json.RawMessage(`{"title":"Read paper","due":"2026-12-01","tasklist_id":"list-a"}`)
+	if _, err := callToolReq("gtasks_create", createArgsRaw); err == nil {
+		t.Fatal("expected gtasks_create to be rejected via tools.call")
+	}
+	if _, err := a.describe("gtasks_create", createArgsRaw); err != nil {
+		t.Fatalf("describe create: %v", err)
+	}
+	res1, err := a.doAction(ctx, "req-create-1", "gtasks_create", createArgsRaw)
 	if err != nil || !strings.Contains(res1["text"].(string), "task-new") || createCount.Load() != 1 {
-		t.Fatalf("create via tools.call failed: count=%d res=%v err=%v", createCount.Load(), res1, err)
+		t.Fatalf("create via actions.do failed: count=%d res=%v err=%v", createCount.Load(), res1, err)
+	}
+	res1Replay, err := a.doAction(ctx, "req-create-1", "gtasks_create", createArgsRaw)
+	if err != nil || res1Replay["text"] != res1["text"] || createCount.Load() != 1 {
+		t.Fatalf("idempotent create replay failed: count=%d res=%v err=%v", createCount.Load(), res1Replay, err)
 	}
 
-	// 3. gtasks_update (patch + move) via tools.call
+	// 3. gtasks_update (patch + move) via actions.describe + actions.do
 	updRaw := json.RawMessage(`{"task_id":"task-1","tasklist_id":"list-a","title":"Buy oat milk","destination_tasklist":"list-b"}`)
-	if _, err := callToolReq("gtasks_update", updRaw); err != nil {
-		t.Fatalf("gtasks_update via tools.call: %v", err)
+	if _, err := callToolReq("gtasks_update", updRaw); err == nil {
+		t.Fatal("expected gtasks_update to be rejected via tools.call")
+	}
+	if _, err := a.describe("gtasks_update", updRaw); err != nil {
+		t.Fatalf("describe update: %v", err)
+	}
+	if _, err := a.doAction(ctx, "req-upd-1", "gtasks_update", updRaw); err != nil {
+		t.Fatalf("gtasks_update via actions.do: %v", err)
 	}
 	if patchCount.Load() != 1 || moveCount.Load() != 1 {
 		t.Fatalf("expected 1 patch + 1 move, got %d/%d", patchCount.Load(), moveCount.Load())
 	}
 
-	// 4. gtasks_complete via tools.call
-	if _, err := callToolReq("gtasks_complete", json.RawMessage(`{"task_id":"task-1","tasklist_id":"list-a","completed":true}`)); err != nil {
-		t.Fatalf("gtasks_complete via tools.call: %v", err)
+	// 4. gtasks_complete via actions.describe + actions.do
+	compRaw := json.RawMessage(`{"task_id":"task-1","tasklist_id":"list-a","completed":true}`)
+	if _, err := callToolReq("gtasks_complete", compRaw); err == nil {
+		t.Fatal("expected gtasks_complete to be rejected via tools.call")
+	}
+	if _, err := a.describe("gtasks_complete", compRaw); err != nil {
+		t.Fatalf("describe complete: %v", err)
+	}
+	if _, err := a.doAction(ctx, "req-comp-1", "gtasks_complete", compRaw); err != nil {
+		t.Fatalf("gtasks_complete via actions.do: %v", err)
 	}
 	if patchCount.Load() != 2 {
 		t.Fatalf("expected 2 patches total, got %d", patchCount.Load())
@@ -356,7 +380,7 @@ func TestAllFiveToolsAndIdempotency(t *testing.T) {
 	}
 
 	// Validation rejection checks
-	if _, err := callToolReq("gtasks_create", json.RawMessage(`{"title":"Bad","due":"2026-11-28T15:00:00Z"}`)); err == nil {
+	if _, err := a.doAction(ctx, "req-bad-due", "gtasks_create", json.RawMessage(`{"title":"Bad","due":"2026-11-28T15:00:00Z"}`)); err == nil {
 		t.Fatal("expected date-only due validation failure")
 	}
 }
@@ -386,9 +410,9 @@ func TestManifestSecurityAndContextBudget(t *testing.T) {
 	if len(m.Permissions.Network) != 2 || m.Permissions.Network[0] != "tasks.googleapis.com" || m.Permissions.Network[1] != "oauth2.googleapis.com" {
 		t.Fatalf("unexpected network permissions: %v", m.Permissions.Network)
 	}
-	// Strictly 5 tools total (4 direct tools.list + 1 gated actions.list)
-	if len(readTools) != 4 || len(actionTools) != 1 || actionTools[0].Name != "gtasks_delete" {
-		t.Fatalf("expected 4 tools.list + 1 actions.list (gtasks_delete), got %d + %d", len(readTools), len(actionTools))
+	// Strictly 5 tools total (1 read-only tools.list + 4 gated write actions.list)
+	if len(readTools) != 1 || readTools[0].Name != "gtasks_list" || len(actionTools) != 4 {
+		t.Fatalf("expected 1 tools.list (gtasks_list) + 4 actions.list, got %d + %d", len(readTools), len(actionTools))
 	}
 	// v0.5.1: only irreversible deletion (gtasks_delete) stays in confirm_always;
 	// routine reversible writes (gtasks_create, gtasks_update, gtasks_complete) are excluded.

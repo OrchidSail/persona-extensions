@@ -367,7 +367,7 @@ func TestV051ConfirmAlwaysPolicy(t *testing.T) {
 		t.Fatalf("read SKILL.md: %v", err)
 	}
 	skill := string(skillBytes)
-	for _, want := range []string{"gtasks_create", "gtasks_update", "gtasks_complete", "gtasks_delete", "confirm_always", "直接执行", "绝不私自自动修改任务"} {
+	for _, want := range []string{"gtasks_create", "gtasks_update", "gtasks_complete", "gtasks_delete", "confirm_always", "actions.list", "绝不私自自动修改任务"} {
 		if !strings.Contains(skill, want) {
 			t.Fatalf("SKILL.md missing expected guidance %q", want)
 		}
@@ -378,51 +378,63 @@ func TestV052RoutingAndConfirmContract(t *testing.T) {
 	a := newApp()
 	ctx := context.Background()
 
-	// 1. tools.list must contain gtasks_list + routine writes (create/update/complete), NEVER gtasks_delete
+	// 1. tools.list must be strictly read-only: ONLY gtasks_list
 	tlRaw, err := a.connector(ctx, "tools.list", nil)
 	if err != nil {
 		t.Fatalf("tools.list: %v", err)
 	}
-	tlMap := tlRaw.(map[string]any)
-	tlDefs := tlMap["tools"].([]toolDef)
+	tlDefs := tlRaw.(map[string]any)["tools"].([]toolDef)
 	gotTools := make([]string, 0, len(tlDefs))
+	toolSet := make(map[string]bool, len(tlDefs))
 	for _, d := range tlDefs {
 		gotTools = append(gotTools, d.Name)
+		toolSet[d.Name] = true
 	}
-	wantTools := []string{"gtasks_list", "gtasks_create", "gtasks_update", "gtasks_complete"}
+	wantTools := []string{"gtasks_list"}
 	if strings.Join(gotTools, ",") != strings.Join(wantTools, ",") {
 		t.Fatalf("tools.list = %v, want %v", gotTools, wantTools)
 	}
 
-	// 2. actions.list must contain ONLY gtasks_delete
+	// 2. actions.list must contain all 4 write actions: create, update, complete, delete
 	alRaw, err := a.connector(ctx, "actions.list", nil)
 	if err != nil {
 		t.Fatalf("actions.list: %v", err)
 	}
 	alDefs := alRaw.(map[string]any)["tools"].([]toolDef)
-	if len(alDefs) != 1 || alDefs[0].Name != "gtasks_delete" {
-		t.Fatalf("actions.list = %+v, want only [gtasks_delete]", alDefs)
+	gotActions := make([]string, 0, len(alDefs))
+	actionSet := make(map[string]bool, len(alDefs))
+	for _, d := range alDefs {
+		gotActions = append(gotActions, d.Name)
+		actionSet[d.Name] = true
+	}
+	wantActions := []string{"gtasks_create", "gtasks_update", "gtasks_complete", "gtasks_delete"}
+	if strings.Join(gotActions, ",") != strings.Join(wantActions, ",") {
+		t.Fatalf("actions.list = %v, want %v", gotActions, wantActions)
 	}
 
-	// 3. tools.call must explicitly reject gtasks_delete (anti-bypass)
-	delCall, _ := json.Marshal(map[string]any{"name": "gtasks_delete", "args": map[string]any{"task_id": "t-1"}})
-	if _, err := a.connector(ctx, "tools.call", delCall); err == nil {
-		t.Fatal("tools.call must reject gtasks_delete")
-	}
-
-	// 4. actions.describe and actions.do must reject routine writes moved to tools.call
-	for _, name := range []string{"gtasks_create", "gtasks_update", "gtasks_complete"} {
-		descReq, _ := json.Marshal(map[string]any{"name": name, "args": map[string]any{"title": "x", "task_id": "t-1"}})
-		if _, err := a.connector(ctx, "actions.describe", descReq); err == nil {
-			t.Fatalf("actions.describe must reject %s", name)
-		}
-		doReq, _ := json.Marshal(map[string]any{"request_id": "req-" + name, "name": name, "args": map[string]any{"title": "x", "task_id": "t-1"}})
-		if _, err := a.connector(ctx, "actions.do", doReq); err == nil {
-			t.Fatalf("actions.do must reject %s", name)
+	// 3. tools.call must explicitly reject ALL write actions (anti-bypass)
+	for _, name := range wantActions {
+		callRaw, _ := json.Marshal(map[string]any{"name": name, "args": map[string]any{"title": "x", "task_id": "t-1"}})
+		if _, err := a.connector(ctx, "tools.call", callRaw); err == nil {
+			t.Fatalf("tools.call must reject write action %s", name)
 		}
 	}
 
-	// 5. manifest agent_tools tightened to read-only ["gtasks_list", "gtasks_lists"] and confirm_always=["gtasks_delete"]
+	// 4. actions.describe must accept all 4 write actions
+	describePayloads := map[string]map[string]any{
+		"gtasks_create":   {"title": "Draft spec", "due": "2026-12-01"},
+		"gtasks_update":   {"task_id": "t-1", "title": "Updated spec"},
+		"gtasks_complete": {"task_id": "t-1", "completed": true},
+		"gtasks_delete":   {"task_id": "t-1"},
+	}
+	for name, args := range describePayloads {
+		descReq, _ := json.Marshal(map[string]any{"name": name, "args": args})
+		if _, err := a.connector(ctx, "actions.describe", descReq); err != nil {
+			t.Fatalf("actions.describe(%s) failed: %v", name, err)
+		}
+	}
+
+	// 5. manifest agent_tools and confirm_always must strictly match runtime tools.list / actions.list
 	for _, raw := range [][]byte{authorManifest, manifest} {
 		var m struct {
 			Version     string `json:"version"`
@@ -440,11 +452,21 @@ func TestV052RoutingAndConfirmContract(t *testing.T) {
 			t.Fatalf("version = %q, want 0.5.2", m.Version)
 		}
 		c := m.Contributes.Connectors[0]
-		if strings.Join(c.AgentTools, ",") != "gtasks_list,gtasks_lists" {
-			t.Fatalf("agent_tools = %v, want [gtasks_list gtasks_lists]", c.AgentTools)
+		if strings.Join(c.AgentTools, ",") != "gtasks_list" {
+			t.Fatalf("agent_tools = %v, want [gtasks_list]", c.AgentTools)
+		}
+		for _, name := range c.AgentTools {
+			if !toolSet[name] {
+				t.Fatalf("manifest agent_tools references unknown runtime tool %q", name)
+			}
 		}
 		if strings.Join(c.ConfirmAlways, ",") != "gtasks_delete" {
 			t.Fatalf("confirm_always = %v, want [gtasks_delete]", c.ConfirmAlways)
+		}
+		for _, name := range c.ConfirmAlways {
+			if !actionSet[name] {
+				t.Fatalf("manifest confirm_always references unknown runtime action %q", name)
+			}
 		}
 	}
 }
