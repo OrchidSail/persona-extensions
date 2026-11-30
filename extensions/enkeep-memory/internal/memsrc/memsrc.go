@@ -7,8 +7,11 @@ package memsrc
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"hash"
+	"hash/fnv"
 	"regexp"
 	"slices"
 	"sort"
@@ -84,7 +87,8 @@ type item struct {
 	standing bool
 	rank     int
 	last     string
-	text     string // a curated entry's line as answered, when not its recall line (standing, or with its quote)
+	text     string // a curated standing entry's pre-formatted line; empty for non-standing entries (formatted lazily in entryOf)
+	line     string // cached strings.TrimSpace(recall.Line(e)) computed once during pool build
 }
 
 // Extra is an entry made elsewhere in the extension (the periodic overview's L1 principles and contracts,
@@ -272,18 +276,19 @@ func Rank(e *entry.Entry) int {
 	if e.Pinned {
 		return 1000
 	}
-	if entry.IsOpsRunbookEntry(e) && Status(e) == "active" {
+	active := Status(e) == "active"
+	if active && entry.IsOpsRunbookEntry(e) {
 		base := 840 + min(100, entry.Score(e))
 		today := nowFn().Format("2006-01-02")
-		w := entry.OpsRunbookWeight(e, today)
+		w := entry.OpsRunbookWeightForKnown(e, today)
 		return max(0, min(940, int(float64(base)*w)))
 	}
 	r := entry.Score(e) * 9
 	if IsWeakRelation(e) {
 		r = min(r, 9)
-	} else if IsUserOwned(e) && Status(e) == "active" && entry.KindOf(e) != "" {
+	} else if active && IsUserOwned(e) && entry.KindOf(e) != "" {
 		r = max(r, 820)
-	} else if entityAnchoredRule(e) && Status(e) == "active" {
+	} else if active && entityAnchoredRule(e) {
 		r = max(r, 750)
 	}
 	return max(0, min(891, r))
@@ -616,8 +621,21 @@ var momentWords = map[string][]string{
 var genericTypes = map[string]bool{"": true, "correction": true, "preference": true, "纠正": true}
 
 // Counts summarises a source's pool: entries, active, standing, and Backfilled: read before the 0.2.0-beta.40 tagging
-// rules and tagged by them now (Tags).
-type Counts struct{ Entries, Active, Standing, Backfilled int }
+// rules and tagged by them now (Tags). For the hub's read (HubPageWith), Withheld counts the candidate and dormant
+// entries left out because the hub takes only active ones, and Capped the active ones past HubPoolMost; neither is
+// in Entries.
+type Counts struct{ Entries, Active, Standing, Backfilled, Withheld, Capped int }
+
+// HubPoolMost bounds the entries the hub's read is answered (HubPageWith). The hub follows at most 250 pages of 200
+// entries (50,000) and throws the whole read away past that (nwverse/persona server/internal/assistant
+// memory_extension_wire.go memoryExtensionMaxPages, extmgr/memory_sources.go): no entry at all then reaches a standing
+// channel or a recall. 25,000 is 125 pages, half of that bound, and about 1.5 times the active entries of the largest
+// production state when it was set (16,408 curated, 0.4.3); past it the lowest in the page order (standing first,
+// then rank, then newest) are left out, so the read always completes.
+const HubPoolMost = 25000
+
+// hubPoolMost is the bound hubPool applies: HubPoolMost, smaller in tests.
+var hubPoolMost = HubPoolMost
 
 // Page answers one memory.entries page of st. The order is standing first, then rank, then newest; after is the
 // last answered entry's place, so pages stay consistent while entries come and go between them.
@@ -632,6 +650,18 @@ func PageWithProfile(st *store.State, sum *profile.Summary, p Params) (Result, C
 // id, facet or space the protocol would refuse, or whose text is empty or taken, is left out; its text, categories and
 // subjects are cut to the protocol's bounds.
 func PageWith(st *store.State, sum *profile.Summary, extras []Extra, p Params) (Result, Counts, error) {
+	return pageWith(st, sum, extras, p, false)
+}
+
+// HubPageWith is PageWith as the hub's memory.entries is answered: only what the hub uses. The hub keeps only entries
+// whose status is active (memoryExtensionEntryOf drops the others before the standing channel, the recall and the
+// Inbox see any of them), so candidate and dormant entries are left out unless they are in the standing set, and the
+// pool is cut to HubPoolMost in the page order. Everything else (order, standing set, texts, cursors) is PageWith's.
+func HubPageWith(st *store.State, sum *profile.Summary, extras []Extra, p Params) (Result, Counts, error) {
+	return pageWith(st, sum, extras, p, true)
+}
+
+func pageWith(st *store.State, sum *profile.Summary, extras []Extra, p Params, hub bool) (Result, Counts, error) {
 	var from *key
 	if p.After != "" {
 		b, err := base64.RawURLEncoding.DecodeString(p.After)
@@ -642,18 +672,130 @@ func PageWith(st *store.State, sum *profile.Summary, extras []Extra, p Params) (
 		from = &k
 	}
 	limit := min(max(p.Limit, 1), MaxLimit)
-	var all []item
+	all, n := pagePool(st, sum, extras, ClampResidentBytes(p.ResidentBytes), hub)
+	start := 0
+	if from != nil {
+		start = sort.Search(len(all), func(i int) bool { return before(*from, all[i].key()) })
+	}
+	// Every entry's categories and space are decided (Tags), so the page keeps the protocol's promise: tagged.
+	res := Result{Entries: []Entry{}, Tagged: true}
+	size := 64
+	for i := start; i < len(all); i++ {
+		if len(res.Entries) == limit {
+			res.HasMore = true
+			break
+		}
+		x := entryOf(st, all[i])
+		b, _ := json.Marshal(x)
+		if size+len(b)+1 > MaxBytes && len(res.Entries) > 0 {
+			res.HasMore = true
+			break
+		}
+		size += len(b) + 1
+		res.Entries = append(res.Entries, x)
+		k, _ := json.Marshal(all[i].key())
+		if a := base64.RawURLEncoding.EncodeToString(k); len(a) <= MaxAfter {
+			res.After = a
+		}
+	}
+	if !res.HasMore {
+		res.After = ""
+	}
+	return res, n, nil
+}
+
+// poolCacheKey identifies a built sorted page pool for a given *store.State.
+// Content hashes for sum and extras prevent stale hits both when overview.Exits allocates a fresh slice with identical
+// content (allowing cache hits across pages) and when a caller mutates sum/extras in place (forcing a rebuild).
+type poolCacheKey struct {
+	entriesLen int
+	smallHash  uint64
+	room       int
+	hub        bool
+	hubMost    int
+	today      string
+	hasSum     bool
+	sumHash    [16]byte
+	extrasLen  int
+	extrasHash [16]byte
+}
+
+type poolCacheEntry struct {
+	key    poolCacheKey
+	all    []item
+	counts Counts
+}
+
+const maxPoolCache = 4
+
+// pagePoolCache caches the sorted item pool and Counts for the active snapshot *store.State so paginated
+// memory.entries RPCs (hundreds of pages over the same snapshot) do not re-scan and re-sort all entries per page.
+// Switching to a new *store.State (after Publish) replaces the active state and releases the old snapshot for GC.
+var pagePoolCache struct {
+	mu      sync.RWMutex
+	st      *store.State
+	entries []poolCacheEntry
+}
+
+func pagePool(st *store.State, sum *profile.Summary, extras []Extra, room int, hub bool) ([]item, Counts) {
+	key := makePoolCacheKey(st, sum, extras, room)
+	if hub {
+		key.hub, key.hubMost = true, hubPoolMost
+	}
+
+	pagePoolCache.mu.RLock()
+	if pagePoolCache.st == st {
+		for i := range pagePoolCache.entries {
+			if pagePoolCache.entries[i].key == key {
+				all, counts := pagePoolCache.entries[i].all, pagePoolCache.entries[i].counts
+				pagePoolCache.mu.RUnlock()
+				return all, counts
+			}
+		}
+	}
+	pagePoolCache.mu.RUnlock()
+
+	pagePoolCache.mu.Lock()
+	defer pagePoolCache.mu.Unlock()
+	if pagePoolCache.st == st {
+		for i := range pagePoolCache.entries {
+			if pagePoolCache.entries[i].key == key {
+				return pagePoolCache.entries[i].all, pagePoolCache.entries[i].counts
+			}
+		}
+	}
+	all, counts := buildPagePool(st, sum, extras, room)
+	if hub {
+		all, counts = hubPool(st, all)
+	}
+	if pagePoolCache.st != st {
+		pagePoolCache.st = st
+		pagePoolCache.entries = pagePoolCache.entries[:0]
+	}
+	if len(pagePoolCache.entries) >= maxPoolCache {
+		copy(pagePoolCache.entries, pagePoolCache.entries[1:])
+		pagePoolCache.entries[len(pagePoolCache.entries)-1] = poolCacheEntry{key: key, all: all, counts: counts}
+	} else {
+		pagePoolCache.entries = append(pagePoolCache.entries, poolCacheEntry{key: key, all: all, counts: counts})
+	}
+	return all, counts
+}
+
+func buildPagePool(st *store.State, sum *profile.Summary, extras []Extra, room int) ([]item, Counts) {
+	all := make([]item, 0, len(st.Entries)+len(extras))
 	var n Counts
-	stand := standingSet(st, extras, ClampResidentBytes(p.ResidentBytes))
+	stand := standingSet(st, extras, room)
 	for _, e := range st.Entries {
-		if !Pageable(st, e) || !idRe.MatchString(e.ID) || strings.TrimSpace(recall.Line(e)) == "" {
+		if !Pageable(st, e) || !idRe.MatchString(e.ID) {
 			continue
 		}
-		it := item{e: e, rank: Rank(e), last: e.Last}
+		line := strings.TrimSpace(recall.Line(e))
+		if line == "" {
+			continue
+		}
+		it := item{e: e, rank: Rank(e), last: e.Last, line: line}
 		if c, ok := stand[e.ID]; ok {
 			it.standing, it.rank, it.text = true, c.rank, c.text
-		} else if q := Quote(e); q != "" {
-			it.text = clip(strings.TrimSpace(recall.Line(e)), MaxText-utf8.RuneCountInString(q)-1) + " " + q
 		}
 		all = append(all, it)
 		n.Entries++
@@ -715,35 +857,184 @@ func PageWith(st *store.State, sum *profile.Summary, extras []Extra, p Params) (
 		}
 	}
 	sort.Slice(all, func(i, j int) bool { return before(all[i].key(), all[j].key()) })
-	start := 0
-	if from != nil {
-		start = sort.Search(len(all), func(i int) bool { return before(*from, all[i].key()) })
-	}
-	// Every entry's categories and space are decided (Tags), so the page keeps the protocol's promise: tagged.
-	res := Result{Entries: []Entry{}, Tagged: true}
-	size := 64
-	for i := start; i < len(all); i++ {
-		if len(res.Entries) == limit {
-			res.HasMore = true
-			break
+	return all, n
+}
+
+// hubPool is the sorted pool all cut to what the hub uses (HubPageWith): standing entries, then the active ones, at most
+// HubPoolMost in all's order; the counts are those of what is kept. all is not changed (it may be cached).
+func hubPool(st *store.State, all []item) ([]item, Counts) {
+	out := make([]item, 0, min(len(all), hubPoolMost))
+	var n Counts
+	for _, it := range all {
+		if !it.standing && it.status() != "active" {
+			n.Withheld++
+			continue
 		}
-		x := entryOf(st, all[i])
-		b, _ := json.Marshal(x)
-		if size+len(b)+1 > MaxBytes && len(res.Entries) > 0 {
-			res.HasMore = true
-			break
+		if len(out) == hubPoolMost {
+			n.Capped++
+			continue
 		}
-		size += len(b) + 1
-		res.Entries = append(res.Entries, x)
-		k, _ := json.Marshal(all[i].key())
-		if a := base64.RawURLEncoding.EncodeToString(k); len(a) <= MaxAfter {
-			res.After = a
+		out = append(out, it)
+		n.Entries++
+		if it.status() == "active" {
+			n.Active++
+		}
+		if it.standing {
+			n.Standing++
+		}
+		if it.e != nil && !Tagged(st, it.e) {
+			n.Backfilled++
 		}
 	}
-	if !res.HasMore {
-		res.After = ""
+	return out, n
+}
+
+// status is the protocol status the item is answered with (entryOf: Status for a curated entry, its own for one made
+// elsewhere, active when unset).
+func (it item) status() string {
+	if it.e != nil {
+		return Status(it.e)
 	}
-	return res, n, nil
+	if it.x.Status == "" {
+		return "active"
+	}
+	return it.x.Status
+}
+
+func makePoolCacheKey(st *store.State, sum *profile.Summary, extras []Extra, room int) poolCacheKey {
+	k := poolCacheKey{
+		entriesLen: len(st.Entries),
+		smallHash:  smallStateFingerprint(st),
+		room:       room,
+		today:      nowFn().Format("2006-01-02"),
+		hasSum:     sum != nil,
+		extrasLen:  len(extras),
+	}
+	if sum != nil {
+		k.sumHash = profileFingerprint(sum)
+	}
+	if len(extras) > 0 {
+		k.extrasHash = extrasFingerprint(extras)
+	}
+	return k
+}
+
+const smallStateFingerprintMax = 64
+
+// smallStateFingerprint computes an order-independent fingerprint of entry metadata for small states (<= 64 entries)
+// so tests that mutate entry fields in-place on the same *store.State never see stale cached counts; large production
+// states are immutable snapshots from Live.Snapshot() and skip this O(N) scan.
+func smallStateFingerprint(st *store.State) uint64 {
+	if len(st.Entries) > smallStateFingerprintMax {
+		return 0
+	}
+	var acc uint64
+	for id, e := range st.Entries {
+		h := fnv.New64a()
+		hashString(h, id)
+		if e != nil {
+			hashBool(h, e.Tagged)
+			hashBool(h, e.Pinned)
+			hashString(h, string(e.Status))
+			hashString(h, e.Text)
+			hashString(h, e.Updated)
+			hashString(h, e.Last)
+			hashInt(h, e.Count)
+		}
+		acc ^= h.Sum64()
+	}
+	return acc
+}
+
+func hashString(h hash.Hash, s string) {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], uint64(len(s)))
+	_, _ = h.Write(b[:])
+	_, _ = h.Write([]byte(s))
+}
+
+func hashInt(h hash.Hash, v int) {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], uint64(v))
+	_, _ = h.Write(b[:])
+}
+
+func hashBool(h hash.Hash, v bool) {
+	if v {
+		_, _ = h.Write([]byte{1})
+	} else {
+		_, _ = h.Write([]byte{0})
+	}
+}
+
+func hashStrings(h hash.Hash, ss []string) {
+	hashInt(h, len(ss))
+	for _, s := range ss {
+		hashString(h, s)
+	}
+}
+
+func profileFingerprint(sum *profile.Summary) [16]byte {
+	h := fnv.New128a()
+	hashInt(h, sum.SourceCount)
+	hashString(h, sum.Day)
+	hashString(h, sum.GeneratedAt)
+	hashString(h, sum.Overview)
+	hashStrings(h, sum.Recent)
+	hashInt(h, len(sum.Sections))
+	for _, sec := range sum.Sections {
+		hashString(h, string(sec.Facet))
+		hashString(h, sec.Summary)
+		hashInt(h, len(sec.Points))
+		for _, pt := range sec.Points {
+			hashString(h, pt.Text)
+		}
+		hashStrings(h, sec.Subjects)
+	}
+	hashInt(h, len(sum.Sensitive))
+	for _, sens := range sum.Sensitive {
+		hashString(h, sens.Category)
+		hashString(h, sens.Summary)
+		hashString(h, sens.OriginSpace)
+		hashInt(h, len(sens.Points))
+	}
+	var out [16]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func extrasFingerprint(extras []Extra) [16]byte {
+	h := fnv.New128a()
+	hashInt(h, len(extras))
+	for i := range extras {
+		x := &extras[i]
+		e := &x.Entry
+		hashString(h, e.ID)
+		hashString(h, e.Text)
+		hashString(h, e.Facet)
+		hashString(h, e.Status)
+		hashString(h, e.OriginSpace)
+		hashStrings(h, e.Categories)
+		hashBool(h, e.Standing)
+		hashInt(h, e.Rank)
+		hashStrings(h, e.Subjects)
+		hashString(h, x.Last)
+		hashInt(h, x.Score)
+		hashString(h, x.Kind)
+		hashStrings(h, x.Evidence)
+		hashString(h, x.L1Kind)
+		hashBool(h, x.Hard)
+		hashString(h, x.Polarity)
+		hashString(h, x.Dimension)
+		hashString(h, x.Group)
+		hashInt(h, x.Quotes)
+		hashString(h, x.Body)
+		hashString(h, x.Suffix)
+		hashStrings(h, x.CoveredIDs)
+	}
+	var out [16]byte
+	h.Sum(out[:0])
+	return out
 }
 
 // profileItems converts a profile summary into memory.entries items. Profile summaries (general overview, six-facet
@@ -877,7 +1168,19 @@ func entryOf(st *store.State, it item) Entry {
 	e := it.e
 	text := it.text
 	if text == "" {
-		text = strings.TrimSpace(recall.Line(e))
+		line := it.line
+		if line == "" {
+			line = strings.TrimSpace(recall.Line(e))
+		}
+		if !it.standing {
+			if q := Quote(e); q != "" {
+				text = clip(line, MaxText-utf8.RuneCountInString(q)-1) + " " + q
+			} else {
+				text = line
+			}
+		} else {
+			text = line
+		}
 	}
 	x := Entry{ID: e.ID, Text: clip(text, MaxText), Status: Status(e), Standing: it.standing,
 		Rank: it.rank, Subjects: Subjects(st, e)}
@@ -1039,6 +1342,7 @@ func workStandingSet(st *store.State, extras []Extra, room int) map[string]stand
 
 	// Collect Bucket 0 (Hot Slot: genuinely user-owned Pinned + active 7d non-ops Fast-Path) and cold-start L0
 	// fallback candidates per section (0 reliance on S6 assistant notes, 0 ops_runbook, 0 ephemeral, 0 sensitive).
+	needCold := !hasMainProfile || !hasMainPrinciple || !hasMainContract
 	for _, e := range st.Entries {
 		if !idRe.MatchString(e.ID) {
 			continue
@@ -1054,6 +1358,9 @@ func workStandingSet(st *store.State, extras []Extra, room int) map[string]stand
 				}
 			}
 			hotCands = append(hotCands, hc)
+			continue
+		}
+		if !needCold {
 			continue
 		}
 		// Cold-start L0 fallback (v0.4.0 §1.7): T0 SelfReport/FromOnboarding or high-confidence T1 stable entries
