@@ -1337,9 +1337,10 @@ func (s *Store) ArchiveSince(afterSeq int64, maxBatches, maxMsgsPerCall int) ([]
 	return batches, nextSeq, more, nil
 }
 
-// EnforceStorageCap prunes the oldest messages when the SQLite index exceeds maxBytes or maxRows,
-// keeping at least the newest message per chat so chat summaries stay intact.
-// Returns the number of pruned messages.
+// EnforceStorageCap prunes the oldest messages (ordered by ts ASC, seq ASC) when the SQLite index
+// exceeds maxBytes or maxRows, preserving each chat's newest message by (ts, seq) as well as any
+// message referenced by chats.last_msg_id or chats.last_mention_id so chat summaries and inbox
+// anchors remain intact. Returns the number of pruned messages.
 func (s *Store) EnforceStorageCap(ctx context.Context, maxBytes int64, maxRows int) (int64, error) {
 	if maxRows <= 0 {
 		maxRows = defaultMaxRows
@@ -1373,10 +1374,24 @@ func (s *Store) EnforceStorageCap(ctx context.Context, maxBytes int64, maxRows i
 		}
 	}
 
-	// Keep the latest message of each chat so chat rows remain consistent.
+	// Keep each chat's newest message by (ts, seq) and any active last_msg_id / last_mention_id
+	// reference so out-of-order history backfills cannot evict newer rows or orphan chat pointers.
 	res, err := s.db.ExecContext(ctx, `DELETE FROM messages WHERE seq IN (
 		SELECT m.seq FROM messages m
-		WHERE m.seq NOT IN (SELECT MAX(seq) FROM messages GROUP BY chat_jid)
+		WHERE m.seq != (
+			SELECT m2.seq FROM messages m2
+			WHERE m2.chat_jid = m.chat_jid
+			ORDER BY m2.ts DESC, m2.seq DESC
+			LIMIT 1
+		)
+		AND NOT EXISTS (
+			SELECT 1 FROM chats c
+			WHERE c.jid = m.chat_jid
+			  AND (
+				(c.last_msg_id != '' AND c.last_msg_id = m.id)
+				OR (c.last_mention_id != '' AND c.last_mention_id = m.id)
+			  )
+		)
 		ORDER BY m.ts ASC, m.seq ASC
 		LIMIT ?
 	)`, toDelete)
