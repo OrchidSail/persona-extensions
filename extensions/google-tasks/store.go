@@ -1,30 +1,54 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
+
+const maxWriteReceipts = 256
 
 type writeReceipt struct {
 	Key       string    `json:"key"`
 	Status    string    `json:"status"`
 	StartedAt time.Time `json:"started_at"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
 	Text      string    `json:"text,omitempty"`
+}
+
+func (r writeReceipt) sortTime() time.Time {
+	if !r.UpdatedAt.IsZero() {
+		return r.UpdatedAt
+	}
+	return r.StartedAt
 }
 
 type writeStore struct {
 	mu      sync.Mutex
 	path    string
 	entries map[string]writeReceipt
+	now     func() time.Time
 }
 
 func newWriteStore(path string) *writeStore {
-	return &writeStore{path: path, entries: map[string]writeReceipt{}}
+	return &writeStore{
+		path:    path,
+		entries: map[string]writeReceipt{},
+		now:     func() time.Time { return time.Now().UTC() },
+	}
+}
+
+func (s *writeStore) nowTime() time.Time {
+	if s.now != nil {
+		return s.now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func openWriteStore(dir string) (*writeStore, error) {
@@ -53,6 +77,44 @@ func openWriteStore(dir string) (*writeStore, error) {
 	return s, nil
 }
 
+// evictOldestDoneLocked removes the oldest completed ("done") receipts until len(s.entries) < maxWriteReceipts.
+// Pending receipts are never evicted. Returns the evicted entries (for rollback on disk write failure) or an error
+// when no done receipts are available to evict.
+func (s *writeStore) evictOldestDoneLocked() (map[string]writeReceipt, error) {
+	if len(s.entries) < maxWriteReceipts {
+		return nil, nil
+	}
+	type cand struct {
+		id  string
+		rec writeReceipt
+	}
+	done := make([]cand, 0, len(s.entries))
+	for id, r := range s.entries {
+		if r.Status == "done" {
+			done = append(done, cand{id: id, rec: r})
+		}
+	}
+	need := len(s.entries) - maxWriteReceipts + 1
+	if len(done) < need {
+		return nil, errors.New("Google Tasks write receipt history is full of pending changes; preserve it before more changes")
+	}
+	slices.SortFunc(done, func(a, b cand) int {
+		if c := a.rec.sortTime().Compare(b.rec.sortTime()); c != 0 {
+			return c
+		}
+		if c := a.rec.StartedAt.Compare(b.rec.StartedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	evicted := make(map[string]writeReceipt, need)
+	for i := 0; i < need; i++ {
+		evicted[done[i].id] = done[i].rec
+		delete(s.entries, done[i].id)
+	}
+	return evicted, nil
+}
+
 func (s *writeStore) commit(id, key string, fn func() (string, error)) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -65,19 +127,25 @@ func (s *writeStore) commit(id, key string, fn func() (string, error)) (string, 
 		}
 		return "", errors.New("the previous Google Tasks change has an unknown outcome; inspect the task before retrying")
 	}
-	if len(s.entries) >= 256 {
-		return "", errors.New("Google Tasks write receipt history is full; preserve it before more changes")
+	evicted, err := s.evictOldestDoneLocked()
+	if err != nil {
+		return "", err
 	}
-	s.entries[id] = writeReceipt{Key: key, Status: "pending", StartedAt: time.Now().UTC()}
+	startedAt := s.nowTime()
+	s.entries[id] = writeReceipt{Key: key, Status: "pending", StartedAt: startedAt, UpdatedAt: startedAt}
 	if err := s.write(); err != nil {
 		delete(s.entries, id)
+		for k, v := range evicted {
+			s.entries[k] = v
+		}
 		return "", err
 	}
 	text, err := fn()
 	if err != nil {
 		return "", fmt.Errorf("Google Tasks change outcome is unknown; inspect it before retrying: %w", err)
 	}
-	s.entries[id] = writeReceipt{Key: key, Status: "done", StartedAt: time.Now().UTC(), Text: text}
+	finishedAt := s.nowTime()
+	s.entries[id] = writeReceipt{Key: key, Status: "done", StartedAt: startedAt, UpdatedAt: finishedAt, Text: text}
 	if err := s.write(); err != nil {
 		return "", fmt.Errorf("the Google Tasks change may have completed; inspect it before retrying: %w", err)
 	}

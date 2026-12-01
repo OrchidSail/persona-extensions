@@ -492,3 +492,131 @@ func TestRemindersTruncatedScanPreservesKnownTasks(t *testing.T) {
 		}
 	})
 }
+
+// P2-1 regression: assets/LICENSE must attribute Google Tasks (Simple Icons googletasks.svg) with zero Steam/Valve leftovers.
+func TestAssetsLicenseAttributionMatchesGoogleTasks(t *testing.T) {
+	data, err := os.ReadFile("assets/LICENSE")
+	if err != nil {
+		t.Fatalf("read assets/LICENSE: %v", err)
+	}
+	text := string(data)
+	lower := strings.ToLower(text)
+	for _, forbidden := range []string{"steam", "valve"} {
+		if strings.Contains(lower, forbidden) {
+			t.Fatalf("assets/LICENSE contains forbidden leftover %q", forbidden)
+		}
+	}
+	for _, want := range []string{"googletasks.svg", "Google LLC (Google Tasks)", "#4285F4"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("assets/LICENSE missing expected attribution %q", want)
+		}
+	}
+}
+
+// P2-2 regression: writeStore rotates oldest done receipts past 256 writes, preserves all pending receipts,
+// rejects only when all 256 receipts are pending, and persists 0600 consistently across reload.
+func TestWriteStoreEvictsOldestDonePreservesPendingAndPersists0600(t *testing.T) {
+	dir := t.TempDir()
+	s, err := openWriteStore(dir)
+	if err != nil {
+		t.Fatalf("openWriteStore: %v", err)
+	}
+	baseTime := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	var tick int64
+	s.now = func() time.Time {
+		tick++
+		return baseTime.Add(time.Duration(tick) * time.Second)
+	}
+
+	// 1. Seed 10 pending receipts (failed upstream calls) + 250 done receipts (>256 total = 260 writes).
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("pend-%02d", i)
+		if _, err := s.commit(id, "k-"+id, func() (string, error) {
+			return "", fmt.Errorf("upstream timeout %d", i)
+		}); err == nil {
+			t.Fatalf("expected pending error for %s", id)
+		}
+	}
+	var calls atomic.Int32
+	for i := 0; i < 250; i++ {
+		id := fmt.Sprintf("done-%03d", i)
+		txt, err := s.commit(id, "k-"+id, func() (string, error) {
+			calls.Add(1)
+			return "ok-" + id, nil
+		})
+		if err != nil || txt != "ok-"+id {
+			t.Fatalf("commit %s failed: txt=%q err=%v", id, txt, err)
+		}
+	}
+	if calls.Load() != 250 {
+		t.Fatalf("expected 250 fn calls, got %d", calls.Load())
+	}
+	if len(s.entries) != maxWriteReceipts {
+		t.Fatalf("entries len = %d, want %d", len(s.entries), maxWriteReceipts)
+	}
+
+	// All 10 pending receipts MUST still be present (never evicted) and oldest 4 done (done-000..done-003) evicted.
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("pend-%02d", i)
+		rec, ok := s.entries[id]
+		if !ok || rec.Status != "pending" {
+			t.Fatalf("pending receipt %s was lost or corrupted: ok=%v rec=%+v", id, ok, rec)
+		}
+	}
+	for i := 0; i < 4; i++ {
+		id := fmt.Sprintf("done-%03d", i)
+		if _, ok := s.entries[id]; ok {
+			t.Fatalf("oldest done receipt %s should have been evicted", id)
+		}
+	}
+
+	// Latest done receipt MUST remain idempotent without re-running fn.
+	replayTxt, err := s.commit("done-249", "k-done-249", func() (string, error) {
+		calls.Add(1)
+		return "should-not-run", nil
+	})
+	if err != nil || replayTxt != "ok-done-249" || calls.Load() != 250 {
+		t.Fatalf("idempotent replay failed: txt=%q err=%v calls=%d", replayTxt, err, calls.Load())
+	}
+
+	// Verify persisted file permissions (0600) and reload consistency.
+	info, err := os.Stat(s.path)
+	if err != nil {
+		t.Fatalf("stat write-receipts.json: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Fatalf("write-receipts.json perm = %04o, want 0600", perm)
+	}
+	reloaded, err := openWriteStore(dir)
+	if err != nil {
+		t.Fatalf("reopen writeStore: %v", err)
+	}
+	if len(reloaded.entries) != maxWriteReceipts {
+		t.Fatalf("reloaded entries = %d, want %d", len(reloaded.entries), maxWriteReceipts)
+	}
+	if rec, ok := reloaded.entries["done-249"]; !ok || rec.Status != "done" || rec.Text != "ok-done-249" {
+		t.Fatalf("reloaded done-249 mismatch: ok=%v rec=%+v", ok, rec)
+	}
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("pend-%02d", i)
+		if rec, ok := reloaded.entries[id]; !ok || rec.Status != "pending" {
+			t.Fatalf("reloaded pending %s missing: ok=%v rec=%+v", id, ok, rec)
+		}
+	}
+
+	// 2. When all 256 receipts are pending, new request_id MUST be rejected.
+	allPendDir := t.TempDir()
+	ps, err := openWriteStore(allPendDir)
+	if err != nil {
+		t.Fatalf("openWriteStore all-pending: %v", err)
+	}
+	ps.now = s.now
+	for i := 0; i < maxWriteReceipts; i++ {
+		id := fmt.Sprintf("p-%03d", i)
+		_, _ = ps.commit(id, "k-"+id, func() (string, error) { return "", fmt.Errorf("fail") })
+	}
+	_, err = ps.commit("p-overflow", "k-p-overflow", func() (string, error) { return "nope", nil })
+	if err == nil || !strings.Contains(err.Error(), "full of pending") {
+		t.Fatalf("expected full-of-pending error, got %v", err)
+	}
+}
