@@ -405,3 +405,153 @@ func TestEnforceStorageCapBackfillAndChatAnchors(t *testing.T) {
 		}
 	})
 }
+
+func TestUpsertChatPreservesSummaryOnMetadataHint(t *testing.T) {
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("metadata_hint_does_not_wipe_existing_summary_or_cap_anchor", func(t *testing.T) {
+		st, err := OpenStore("")
+		if err != nil {
+			t.Fatalf("OpenStore: %v", err)
+		}
+		defer st.Close()
+
+		chatJID := "12025550141@s.whatsapp.net"
+		tOld := base.Add(-10 * time.Minute)
+		tReal := base
+		tHint := base.Add(30 * time.Minute)
+
+		// Insert an older message and a real latest message (establishing LastMsgID anchor).
+		for _, m := range []Message{
+			{ChatJID: chatJID, ID: "M_OLD", SenderJID: chatJID, SenderName: "Alice", Text: "older hello", At: tOld},
+			{ChatJID: chatJID, ID: "M_REAL", SenderJID: chatJID, SenderName: "Alice", Text: "real preview", At: tReal},
+		} {
+			if _, err := st.UpsertMessage(m, Chat{Name: "Alice"}, false); err != nil {
+				t.Fatalf("UpsertMessage(%s): %v", m.ID, err)
+			}
+		}
+
+		// A metadata-only history-sync chatHint with a newer LastMsgTS and empty LastMsgID
+		// must update chat metadata (e.g. Name/UnreadCount) without clearing LastMsg* fields.
+		if err := st.UpsertChat(Chat{
+			JID:         chatJID,
+			Name:        "Alice Updated",
+			UnreadCount: 3,
+			LastMsgTS:   tHint,
+		}); err != nil {
+			t.Fatalf("UpsertChat(hint): %v", err)
+		}
+
+		chat, ok, err := st.GetChat(chatJID)
+		if err != nil || !ok {
+			t.Fatalf("GetChat: ok=%v err=%v", ok, err)
+		}
+		if chat.Name != "Alice Updated" || chat.UnreadCount != 3 {
+			t.Fatalf("metadata not merged: name=%q unread=%d", chat.Name, chat.UnreadCount)
+		}
+		if chat.LastMsgID != "M_REAL" || !chat.LastMsgTS.Equal(tReal) || chat.LastMsgText != "real preview" || chat.LastMsgFrom != "Alice" || chat.LastMsgMine {
+			t.Fatalf("summary overwritten by metadata hint: id=%q ts=%v text=%q from=%q mine=%v",
+				chat.LastMsgID, chat.LastMsgTS, chat.LastMsgText, chat.LastMsgFrom, chat.LastMsgMine)
+		}
+
+		// EnforceStorageCap must still protect the LastMsgID anchor row while pruning older rows.
+		pruned, err := st.EnforceStorageCap(context.Background(), 0, 1)
+		if err != nil {
+			t.Fatalf("EnforceStorageCap: %v", err)
+		}
+		if pruned != 1 {
+			t.Fatalf("pruned = %d, want 1", pruned)
+		}
+		if _, ok, _ := st.GetMessage(chatJID, "M_REAL"); !ok {
+			t.Fatal("expected LastMsgID anchor M_REAL to survive EnforceStorageCap")
+		}
+		if _, ok, _ := st.GetMessage(chatJID, "M_OLD"); ok {
+			t.Fatal("expected older message M_OLD to be pruned")
+		}
+
+		// UpsertChat carrying a real LastMsgID and newer LastMsgTS must still update all summary fields.
+		tNewer := base.Add(45 * time.Minute)
+		if err := st.UpsertChat(Chat{
+			JID:         chatJID,
+			LastMsgID:   "M_EXPLICIT",
+			LastMsgTS:   tNewer,
+			LastMsgText: "explicit summary",
+			LastMsgFrom: "me",
+			LastMsgMine: true,
+		}); err != nil {
+			t.Fatalf("UpsertChat(explicit): %v", err)
+		}
+		chat, ok, err = st.GetChat(chatJID)
+		if err != nil || !ok {
+			t.Fatalf("GetChat after explicit upsert: ok=%v err=%v", ok, err)
+		}
+		if chat.LastMsgID != "M_EXPLICIT" || !chat.LastMsgTS.Equal(tNewer) || chat.LastMsgText != "explicit summary" || chat.LastMsgFrom != "me" || !chat.LastMsgMine {
+			t.Fatalf("explicit summary not applied: id=%q ts=%v text=%q from=%q mine=%v",
+				chat.LastMsgID, chat.LastMsgTS, chat.LastMsgText, chat.LastMsgFrom, chat.LastMsgMine)
+		}
+	})
+
+	t.Run("empty_chat_hint_ts_advances_and_converges_on_real_messages", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			chatID string
+			order  []Message
+		}{
+			{
+				name:   "oldest_to_newest",
+				chatID: "12025550142@s.whatsapp.net",
+				order: []Message{
+					{ChatJID: "12025550142@s.whatsapp.net", ID: "M_1", SenderJID: "12025550142@s.whatsapp.net", SenderName: "Bob", Text: "first", At: base.Add(-20 * time.Minute)},
+					{ChatJID: "12025550142@s.whatsapp.net", ID: "M_2", SenderJID: "12025550142@s.whatsapp.net", SenderName: "Bob", Text: "second latest", At: base.Add(-5 * time.Minute)},
+				},
+			},
+			{
+				name:   "newest_to_oldest",
+				chatID: "12025550143@s.whatsapp.net",
+				order: []Message{
+					{ChatJID: "12025550143@s.whatsapp.net", ID: "M_2", SenderJID: "12025550143@s.whatsapp.net", SenderName: "Bob", Text: "second latest", At: base.Add(-5 * time.Minute)},
+					{ChatJID: "12025550143@s.whatsapp.net", ID: "M_1", SenderJID: "12025550143@s.whatsapp.net", SenderName: "Bob", Text: "first", At: base.Add(-20 * time.Minute)},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				st, err := OpenStore("")
+				if err != nil {
+					t.Fatalf("OpenStore: %v", err)
+				}
+				defer st.Close()
+
+				tHint1 := base.Add(10 * time.Minute)
+				tHint2 := base.Add(25 * time.Minute)
+				if err := st.UpsertChat(Chat{JID: tc.chatID, Name: "Bob", LastMsgTS: tHint1}); err != nil {
+					t.Fatalf("UpsertChat(hint1): %v", err)
+				}
+				if err := st.UpsertChat(Chat{JID: tc.chatID, Name: "Bob", LastMsgTS: tHint2}); err != nil {
+					t.Fatalf("UpsertChat(hint2): %v", err)
+				}
+				emptyChat, ok, err := st.GetChat(tc.chatID)
+				if err != nil || !ok {
+					t.Fatalf("GetChat(empty): ok=%v err=%v", ok, err)
+				}
+				if emptyChat.LastMsgID != "" || !emptyChat.LastMsgTS.Equal(tHint2) {
+					t.Fatalf("empty chat sort ts = (%q, %v), want (%q, %v)", emptyChat.LastMsgID, emptyChat.LastMsgTS, "", tHint2)
+				}
+
+				for _, m := range tc.order {
+					if _, err := st.UpsertMessage(m, Chat{Name: "Bob"}, false); err != nil {
+						t.Fatalf("UpsertMessage(%s): %v", m.ID, err)
+					}
+				}
+				got, ok, err := st.GetChat(tc.chatID)
+				if err != nil || !ok {
+					t.Fatalf("GetChat(after): ok=%v err=%v", ok, err)
+				}
+				wantTS := base.Add(-5 * time.Minute)
+				if got.LastMsgID != "M_2" || !got.LastMsgTS.Equal(wantTS) || got.LastMsgText != "second latest" || got.LastMsgFrom != "Bob" || got.LastMsgMine {
+					t.Fatalf("converged summary = (id=%q ts=%v text=%q from=%q mine=%v), want M_2 at %v",
+						got.LastMsgID, got.LastMsgTS, got.LastMsgText, got.LastMsgFrom, got.LastMsgMine, wantTS)
+				}
+			})
+		}
+	})
+}

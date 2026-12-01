@@ -530,11 +530,15 @@ func (s *Store) UpsertChat(c Chat) error {
 		existing.AvatarURL = c.AvatarURL
 	}
 	if c.LastMsgTS.After(existing.LastMsgTS) {
-		existing.LastMsgID = c.LastMsgID
-		existing.LastMsgTS = c.LastMsgTS
-		existing.LastMsgText = c.LastMsgText
-		existing.LastMsgFrom = c.LastMsgFrom
-		existing.LastMsgMine = c.LastMsgMine
+		if strings.TrimSpace(c.LastMsgID) != "" {
+			existing.LastMsgID = c.LastMsgID
+			existing.LastMsgTS = c.LastMsgTS
+			existing.LastMsgText = c.LastMsgText
+			existing.LastMsgFrom = c.LastMsgFrom
+			existing.LastMsgMine = c.LastMsgMine
+		} else if strings.TrimSpace(existing.LastMsgID) == "" {
+			existing.LastMsgTS = c.LastMsgTS
+		}
 	}
 	existing.UpdatedAt = now
 	return putChatDB(s.db, existing)
@@ -666,7 +670,7 @@ func (s *Store) UpsertMessage(m Message, chatHint Chat, isLive bool) (inserted b
 		}
 	}
 
-	if m.At.Unix() >= chat.LastMsgTS.Unix() {
+	if strings.TrimSpace(chat.LastMsgID) == "" || m.At.Unix() >= chat.LastMsgTS.Unix() {
 		chat.LastMsgID = m.ID
 		chat.LastMsgTS = m.At
 		chat.LastMsgText = m.Text
