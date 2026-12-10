@@ -137,7 +137,7 @@ func (f *fakeDeviceRelayHub) DeviceRelayCall(ctx context.Context, p wire.DeviceR
 	if p.Channel != phoneControlChannel {
 		return wire.DeviceRelayCallResult{}, &ext.Error{Code: relayErrorPermissionDenied, Message: "unexpected channel " + p.Channel}
 	}
-	payload, perr := decodeRelayPayload(p.Payload)
+	payload, perr := decodeRelayPayload(json.RawMessage(p.Payload))
 	if perr != nil {
 		return wire.DeviceRelayCallResult{
 			CallID:   p.CallID,
@@ -282,8 +282,8 @@ func sampleDeviceMeta(model string, ready bool) phoneControlMeta {
 func sampleDeviceWithMeta(id, name string, primary bool, meta phoneControlMeta) wire.DeviceRelayDevice {
 	now := time.Date(2026, 11, 25, 14, 0, 0, 0, time.UTC)
 	return wire.DeviceRelayDevice{
-		DeviceID:        id,
-		CredentialID:    id,
+		DeviceID:        wire.DeviceRelayDeviceID(id),
+		CredentialID:    wire.DeviceRelayCredentialID(id),
 		Name:            name,
 		Platform:        "android",
 		AppVersion:      "1.4-ui-polish",
@@ -291,7 +291,7 @@ func sampleDeviceWithMeta(id, name string, primary bool, meta phoneControlMeta) 
 		Primary:         primary,
 		Channel:         phoneControlChannel,
 		ProtocolVersion: 1,
-		Meta:            mustJSON(meta),
+		Meta:            wire.DeviceRelayMeta(mustJSON(meta)),
 		ConnectedSince:  now.Add(-10 * time.Minute),
 		LastSeen:        now,
 	}
@@ -441,18 +441,18 @@ func TestDeviceRelayMetaParsingAndChannelIsolation(t *testing.T) {
 		{
 			DeviceID: "dev_ok", CredentialID: "cred_ok", Name: "ExamplePhone Alpha",
 			Platform: "android", AppVersion: "1.4-ui-polish", Online: true, Primary: true,
-			Channel: phoneControlChannel, ProtocolVersion: 1, Meta: androidMetaRaw,
+			Channel: phoneControlChannel, ProtocolVersion: 1, Meta: wire.DeviceRelayMeta(androidMetaRaw),
 			ConnectedSince: t0.Add(-time.Minute), LastSeen: t0,
 		},
 		// Cross-channel device MUST be ignored
 		{
 			DeviceID: "dev_other_ch", Name: "ExampleWatch", Platform: "wearos", Online: true,
-			Channel: "wear_haptics", ProtocolVersion: 1, Meta: androidMetaRaw,
+			Channel: "wear_haptics", ProtocolVersion: 1, Meta: wire.DeviceRelayMeta(androidMetaRaw),
 		},
 		// Empty channel device MUST be ignored
 		{
 			DeviceID: "dev_empty_ch", Name: "Broken Relay", Platform: "android", Online: true,
-			Channel: "", ProtocolVersion: 1, Meta: androidMetaRaw,
+			Channel: "", ProtocolVersion: 1, Meta: wire.DeviceRelayMeta(androidMetaRaw),
 		},
 		// Malformed / non-object / empty / null meta MUST degrade gracefully without panic
 		{
@@ -461,21 +461,21 @@ func TestDeviceRelayMetaParsingAndChannelIsolation(t *testing.T) {
 		},
 		{
 			DeviceID: "dev_null_meta", Name: "Null Meta Phone", Platform: "android", Online: true,
-			Channel: phoneControlChannel, ProtocolVersion: 1, Meta: json.RawMessage(`null`),
+			Channel: phoneControlChannel, ProtocolVersion: 1, Meta: wire.DeviceRelayMeta(`null`),
 		},
 		{
 			DeviceID: "dev_bad_meta", Name: "Bad JSON Phone", Platform: "android", Online: true,
-			Channel: phoneControlChannel, ProtocolVersion: 1, Meta: json.RawMessage(`{not-json`),
+			Channel: phoneControlChannel, ProtocolVersion: 1, Meta: wire.DeviceRelayMeta(`{not-json`),
 		},
 		{
 			DeviceID: "dev_arr_meta", Name: "Array Meta Phone", Platform: "android", Online: true,
-			Channel: phoneControlChannel, ProtocolVersion: 1, Meta: json.RawMessage(`[1,2,3]`),
+			Channel: phoneControlChannel, ProtocolVersion: 1, Meta: wire.DeviceRelayMeta(`[1,2,3]`),
 		},
 		// Keyguard showing -> stateCode locked
 		{
 			DeviceID: "dev_keyguard", Name: "Locked Phone", Platform: "android", Online: true,
 			Channel: phoneControlChannel, ProtocolVersion: 1,
-			Meta: json.RawMessage(`{"model":"Pixel 9","ready":false,"permissions":{"accessibility":true},"runtime":{"interactive":false,"keyguard_showing":true,"device_locked":false}}`),
+			Meta: wire.DeviceRelayMeta(`{"model":"Pixel 9","ready":false,"permissions":{"accessibility":true},"runtime":{"interactive":false,"keyguard_showing":true,"device_locked":false}}`),
 		},
 	}
 
@@ -575,14 +575,14 @@ func TestDeviceRelayBridgeErrorsPayloadCancelAndMismatch(t *testing.T) {
 	bridge := newPhoneControlBridge(hub)
 
 	hub.onCall = func(_ context.Context, p wire.DeviceRelayCallParams, _ phoneControlRelayPayload) (wire.DeviceRelayCallResult, error) {
-		return wire.DeviceRelayCallResult{CallID: p.CallID, DeviceID: p.DeviceID, Channel: "wrong_channel", Ok: true, Result: json.RawMessage(`{}`)}, nil
+		return wire.DeviceRelayCallResult{CallID: p.CallID, DeviceID: p.DeviceID, Channel: "wrong_channel", Ok: true, Result: wire.DeviceRelayResult(`{}`)}, nil
 	}
 	if _, err := bridge.DeviceState(context.Background(), "dev_demo_1"); !errors.Is(err, errUnavailable) || !strings.Contains(err.Error(), "channel_mismatch") {
 		t.Fatalf("expected channel_mismatch rejection, got %v", err)
 	}
 
 	hub.onCall = func(_ context.Context, p wire.DeviceRelayCallParams, _ phoneControlRelayPayload) (wire.DeviceRelayCallResult, error) {
-		return wire.DeviceRelayCallResult{CallID: p.CallID, DeviceID: "dev_other", Channel: phoneControlChannel, Ok: true, Result: json.RawMessage(`{}`)}, nil
+		return wire.DeviceRelayCallResult{CallID: p.CallID, DeviceID: "dev_other", Channel: phoneControlChannel, Ok: true, Result: wire.DeviceRelayResult(`{}`)}, nil
 	}
 	if _, err := bridge.DeviceState(context.Background(), "dev_demo_1"); !errors.Is(err, errUnavailable) || !strings.Contains(err.Error(), "device_mismatch") {
 		t.Fatalf("expected device_mismatch rejection, got %v", err)

@@ -1988,7 +1988,7 @@ func (r *hubRunner) maybeNotifyHandback(mt *hubManagedTask, step int) {
 	mt.mu.Unlock()
 
 	params := wire.AssistantEventParams{
-		ConversationID: originConvID,
+		ConversationID: wire.AssistantConversationID(originConvID),
 		Key:            phoneTaskEventKey(taskID),
 		Replace:        wire.AssistantEventReplaceTrue,
 		Severity:       wire.AssistantEventSeverityInfo,
@@ -2059,7 +2059,7 @@ func (r *hubRunner) maybeNotifyTerminal(mt *hubManagedTask, step int) {
 	}
 
 	params := wire.AssistantEventParams{
-		ConversationID: originConvID,
+		ConversationID: wire.AssistantConversationID(originConvID),
 		Key:            phoneTaskEventKey(taskID),
 		Replace:        wire.AssistantEventReplaceTrue,
 		Severity:       severity,

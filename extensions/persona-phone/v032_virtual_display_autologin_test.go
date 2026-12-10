@@ -62,9 +62,9 @@ func TestLaunchAppDefaultsPreferVirtualDisplayTrueAndSurfacesVirtualDisplayDiagn
 		Name:     "Beta",
 		Online:   true,
 		Primary:  true,
-		Meta: json.RawMessage(`{
+		Meta: wire.DeviceRelayMeta(`{
 			"manufacturer":"exampleoem",
-			"model":"SM-S9360",
+			"model":"Example X1",
 			"android_release":"16",
 			"android_sdk":36,
 			"ready":true,

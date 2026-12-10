@@ -154,7 +154,7 @@ func TestStdioPluginProtocolFakeHubE2E(t *testing.T) {
 						rpcErr = &ext.Error{Code: relayErrorPermissionDenied, Message: "unexpected channel " + cp.Channel}
 						break
 					}
-					payload, perr := decodeRelayPayload(cp.Payload)
+					payload, perr := decodeRelayPayload(json.RawMessage(cp.Payload))
 					if perr != nil {
 						resObj = wire.DeviceRelayCallResult{
 							CallID: cp.CallID, DeviceID: cp.DeviceID, Channel: cp.Channel, Ok: false,
@@ -239,7 +239,7 @@ func TestStdioPluginProtocolFakeHubE2E(t *testing.T) {
 					cancelsSeen = append(cancelsSeen, xp)
 					stateMu.Unlock()
 					select {
-					case cancelCh <- xp.CallID:
+					case cancelCh <- string(xp.CallID):
 					default:
 					}
 					resObj = wire.DeviceRelayCancelResult{Cancelled: true}

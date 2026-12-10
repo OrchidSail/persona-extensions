@@ -442,12 +442,12 @@ func buildDiscoveredDevices(raw []wire.DeviceRelayDevice, defaultDeviceID string
 		if strings.TrimSpace(d.Channel) != phoneControlChannel {
 			continue
 		}
-		id := strings.TrimSpace(d.DeviceID)
+		id := strings.TrimSpace(string(d.DeviceID))
 		if id == "" || seen[id] {
 			continue
 		}
 		seen[id] = true
-		meta := parsePhoneControlMeta(d.Meta)
+		meta := parsePhoneControlMeta(json.RawMessage(d.Meta))
 		name := strings.TrimSpace(d.Name)
 		if name == "" {
 			name = strings.TrimSpace(meta.Model)
@@ -461,7 +461,7 @@ func buildDiscoveredDevices(raw []wire.DeviceRelayDevice, defaultDeviceID string
 		}
 		entry := deviceEntry{
 			id:              id,
-			credentialID:    strings.TrimSpace(d.CredentialID),
+			credentialID:    strings.TrimSpace(string(d.CredentialID)),
 			index:           len(out) + 1,
 			name:            name,
 			manufacturer:    strings.TrimSpace(meta.Manufacturer),

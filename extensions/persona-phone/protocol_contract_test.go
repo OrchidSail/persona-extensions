@@ -600,10 +600,10 @@ func TestExtensionPageViewSchemaAndPlatformBoundaryCopy(t *testing.T) {
 				if err := wire.CheckViewJSON(raw); err != nil {
 					t.Fatalf("CheckViewJSON failed: %v\n%s", err, string(raw))
 				}
-				if got := findRow(t, v, "dev-"+devA.DeviceID).Title; got != tc.wantRowATitle {
+				if got := findRow(t, v, "dev-"+string(devA.DeviceID)).Title; got != tc.wantRowATitle {
 					t.Fatalf("row A title = %q, want %q", got, tc.wantRowATitle)
 				}
-				if got := findRow(t, v, "dev-"+devB.DeviceID).Title; got != tc.wantRowBTitle {
+				if got := findRow(t, v, "dev-"+string(devB.DeviceID)).Title; got != tc.wantRowBTitle {
 					t.Fatalf("row B title = %q, want %q", got, tc.wantRowBTitle)
 				}
 				if got := findRow(t, v, "conn-status").Title; got != tc.wantHeaderTitle {

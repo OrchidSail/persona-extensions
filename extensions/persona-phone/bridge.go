@@ -254,11 +254,11 @@ func (b *phoneControlBridge) callOp(
 	defer cancel()
 
 	res, err := b.hub.DeviceRelayCall(callCtx, wire.DeviceRelayCallParams{
-		DeviceID:  deviceID,
+		DeviceID:  wire.DeviceRelayDeviceID(deviceID),
 		Channel:   phoneControlChannel,
-		CallID:    callID,
+		CallID:    wire.DeviceRelayCallID(callID),
 		TimeoutMs: timeoutMs,
-		Payload:   rawPayload,
+		Payload:   wire.DeviceRelayPayload(rawPayload),
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -280,7 +280,7 @@ func (b *phoneControlBridge) callOp(
 			Err:     errUnavailable,
 		}
 	}
-	if res.DeviceID != "" && res.DeviceID != deviceID {
+	if res.DeviceID != "" && string(res.DeviceID) != deviceID {
 		return &bridgeError{
 			Status:  503,
 			Code:    "device_mismatch",
@@ -294,7 +294,7 @@ func (b *phoneControlBridge) callOp(
 		}
 		return &bridgeError{Status: 503, Message: fmt.Sprintf("phone control %s failed without error details", op), Err: errUnavailable}
 	}
-	trimmedResult := bytes.TrimSpace(res.Result)
+	trimmedResult := bytes.TrimSpace([]byte(res.Result))
 	if out != nil && len(trimmedResult) > 0 && !bytes.Equal(trimmedResult, []byte("null")) {
 		if err := json.Unmarshal(trimmedResult, out); err != nil {
 			return &bridgeError{Status: 503, Message: fmt.Sprintf("invalid %s JSON result from phone", op), Err: errUnavailable}
@@ -312,9 +312,9 @@ func (b *phoneControlBridge) cancelBestEffort(deviceID, callID, reason string) {
 	cctx, cancel := context.WithTimeout(context.Background(), bridgeCancelRPCTimeout)
 	defer cancel()
 	_, _ = b.hub.DeviceRelayCancel(cctx, wire.DeviceRelayCancelParams{
-		DeviceID: deviceID,
+		DeviceID: wire.DeviceRelayDeviceID(deviceID),
 		Channel:  phoneControlChannel,
-		CallID:   callID,
+		CallID:   wire.DeviceRelayCallID(callID),
 		Reason:   reason,
 	})
 }
@@ -334,9 +334,9 @@ func (b *phoneControlBridge) Cancel(ctx context.Context, deviceID, callID, reaso
 	callCtx, cancel := context.WithTimeout(ctx, bridgeCancelRPCTimeout)
 	defer cancel()
 	_, err := b.hub.DeviceRelayCancel(callCtx, wire.DeviceRelayCancelParams{
-		DeviceID: deviceID,
+		DeviceID: wire.DeviceRelayDeviceID(deviceID),
 		Channel:  phoneControlChannel,
-		CallID:   callID,
+		CallID:   wire.DeviceRelayCallID(callID),
 		Reason:   reason,
 	})
 	return mapRPCError(err)

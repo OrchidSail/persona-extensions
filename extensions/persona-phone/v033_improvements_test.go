@@ -32,12 +32,12 @@ func makeV033RelayDevice(id, name, model string) wire.DeviceRelayDevice {
 		"runtime":         map[string]any{"interactive": true, "helper_available": true, "user_unlocked": true, "ready": true},
 	})
 	return wire.DeviceRelayDevice{
-		DeviceID: id,
+		DeviceID: wire.DeviceRelayDeviceID(id),
 		Channel:  phoneControlChannel,
 		Name:     name,
 		Online:   true,
 		Primary:  true,
-		Meta:     meta,
+		Meta:     wire.DeviceRelayMeta(meta),
 	}
 }
 
