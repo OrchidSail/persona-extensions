@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
@@ -39,10 +40,15 @@ var ErrNoAccess = errors.New("no access to the assistant's conversations")
 // ErrAway: the assistant (its manager or its computer) is not connected now; try again on the next run.
 var ErrAway = errors.New("the assistant is away")
 
+// ErrReadRefused: the hub explicitly refused reading a single conversation's messages (for example,
+// bad_request for a non-root physical segment of a logical conversation, forbidden/permission_denied,
+// refused, conversation_deleted, or not_found). Aliases kbsrc.ErrReadRefused so callers can match either.
+var ErrReadRefused = kbsrc.ErrReadRefused
+
 // Origins of a conversation opened directly by the user: in the app, with a channel's /new, or from a space
 // extension (space-conversations). Spawned supervisor conversations and space-tagged interactive task conversations
 // (such as health workout debriefs) are additionally admitted when they contain genuine human RoleUser turns,
-// filtering out pure automated relays and task templates (v0.5 P0-3).
+// filtering out pure automated relays and task templates.
 var userOrigins = []string{"user", "channel", "extension"}
 
 // UserOrigin says whether a conversation of this origin was opened directly by the user.
@@ -117,10 +123,11 @@ func (s *Source) SpaceOf(chatID string) string {
 	return ""
 }
 
-// hubConversation mirrors wire.AssistantConversation while capturing optional space metadata that newer hubs emit.
+// hubConversation embeds wire.AssistantConversation (which carries Space and
+// Project directly from the SDK) and retains optional legacy OriginSpace for
+// baseline Hub.Conversations space inference on older hubs.
 type hubConversation struct {
 	wire.AssistantConversation
-	Space       string `json:"space,omitempty"`
 	OriginSpace string `json:"origin_space,omitempty"`
 }
 
@@ -130,11 +137,54 @@ type hubConversationsResult struct {
 	NextOffset *int              `json:"next_offset,omitempty"`
 }
 
-// Hub reads the conversations with assistant.conversations and assistant.messages (scope assistant.read).
+// ConversationPlace holds the hub's authoritative space and bound project slug
+// for one assistant conversation returned by assistant.conversations.
+type ConversationPlace struct {
+	ID      string
+	Space   string
+	Project string
+}
+
+// ConversationPlacesDefaultSince is the fixed early RFC 3339 lower bound
+// passed to assistant.conversations (with include_archived=true and limit=200
+// pagination) because the hub requires a non-empty RFC 3339 since parameter
+// even when scanning archived historical conversations for wire alignment.
+const ConversationPlacesDefaultSince = "2020-01-01T00:00:00Z"
+
+// maxConversationPlacePages bounds assistant.conversations pagination during
+// coordinate-cache refreshes so an unexpected next_offset cannot loop forever.
+const maxConversationPlacePages = 200
+
+// ErrConversationPlacesTruncated is returned by Hub.ConversationPlaces when
+// pagination reaches maxConversationPlacePages while the hub still reports a
+// next_offset, so callers never silently treat a partial conversation table as
+// complete.
+var ErrConversationPlacesTruncated = errors.New("assistant.conversations exceeded page limit")
+
+// SessionPlace holds one resolved coordinate record returned by
+// assistant.session_places verbatim without trimming, lowercasing, or
+// whitespace rewriting.
+type SessionPlace struct {
+	ID        string
+	LogicalID string
+	Found     bool
+	Main      bool
+	Space     string
+	Project   string
+}
+
+// maxSessionPlacesBatch bounds each assistant.session_places RPC request to
+// the schema limit (assistant.schema.json maxItems: 200).
+const maxSessionPlacesBatch = 200
+
+// Hub reads the conversations with assistant.conversations, assistant.messages,
+// and assistant.session_places (scope assistant.read).
 type Hub struct{ H *ext.Hub }
 
 func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conversation, error) {
-	p := wire.AssistantConversationsParams{Since: since.UTC().Format(time.RFC3339), Limit: 200}
+	// Include archived conversations: without the flag the hub lists only live conversations, so every
+	// archived Persona assistant conversation (all runtimes) is missed by daily, backfill and rerun reads.
+	p := wire.AssistantConversationsParams{Since: since.UTC().Format(time.RFC3339), Limit: 200, IncludeArchived: true}
 	if !until.IsZero() {
 		p.Until = until.UTC().Format(time.RFC3339)
 	}
@@ -186,6 +236,109 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 	}
 }
 
+// ConversationPlaces pages assistant.conversations (with include_archived=true
+// and limit=200) from since without fetching message bodies, returning the
+// hub's authoritative space and project coordinates verbatim for wire node-ID
+// alignment (no trimming, lowercasing, or whitespace rewriting).
+func (h Hub) ConversationPlaces(ctx context.Context, since time.Time) ([]ConversationPlace, error) {
+	if h.H == nil {
+		return nil, ErrNoAccess
+	}
+	sinceStr := ConversationPlacesDefaultSince
+	if !since.IsZero() {
+		sinceStr = since.UTC().Format(time.RFC3339)
+	}
+	p := wire.AssistantConversationsParams{
+		Since:           sinceStr,
+		Limit:           200,
+		IncludeArchived: true,
+	}
+	seen := make(map[string]bool)
+	var out []ConversationPlace
+	for page := 0; page < maxConversationPlacePages; page++ {
+		r, err := h.H.AssistantConversations(ctx, p)
+		if err != nil {
+			return out, mapErr(err)
+		}
+		for _, c := range r.Items {
+			id := c.ID
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			project := c.Project
+			space := c.Space
+			if c.Main {
+				space, project = "", ""
+			} else if project != "" {
+				// Direction-leader conversations always keep space empty.
+				space = ""
+			}
+			out = append(out, ConversationPlace{
+				ID:      id,
+				Space:   space,
+				Project: project,
+			})
+		}
+		if r.NextOffset == nil || *r.NextOffset <= p.Offset {
+			return out, nil
+		}
+		p.Offset = *r.NextOffset
+	}
+	return out, fmt.Errorf("assistant.conversations exceeded %d pages: %w", maxConversationPlacePages, ErrConversationPlacesTruncated)
+}
+
+// SessionPlaces resolves bare conversation or task-session IDs through
+// assistant.session_places in bounded batches of at most maxSessionPlacesBatch
+// (200), ignoring blank IDs and collapsing exact duplicates in first-seen order.
+// Any RPC error aborts and returns a mapped error without partial success so
+// callers never overwrite cached coordinates after a transient failure.
+func (h Hub) SessionPlaces(ctx context.Context, ids []string) ([]SessionPlace, error) {
+	if h.H == nil {
+		return nil, ErrNoAccess
+	}
+	clean := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, raw := range ids {
+		if strings.TrimSpace(raw) == "" || seen[raw] {
+			continue
+		}
+		seen[raw] = true
+		clean = append(clean, raw)
+	}
+	if len(clean) == 0 {
+		return nil, nil
+	}
+	out := make([]SessionPlace, 0, len(clean))
+	for start := 0; start < len(clean); start += maxSessionPlacesBatch {
+		end := min(start+maxSessionPlacesBatch, len(clean))
+		r, err := h.H.AssistantSessionPlaces(ctx, wire.AssistantSessionPlacesParams{
+			Ids: clean[start:end],
+		})
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		for _, item := range r.Items {
+			id := item.ID.String()
+			if id == "" {
+				continue
+			}
+			sp := SessionPlace{
+				ID:        id,
+				LogicalID: item.LogicalID.String(),
+				Found:     item.Found,
+			}
+			if item.Found {
+				sp.Main = item.Main
+				sp.Space = item.Space
+				sp.Project = item.Project
+			}
+			out = append(out, sp)
+		}
+	}
+	return out, nil
+}
+
 // maxPages bounds one conversation-day's reading: a page can be empty after a long stretch of tool work, so the
 // loop follows next_seq, but never forever.
 const maxPages = 200
@@ -199,7 +352,7 @@ func (h Hub) Messages(ctx context.Context, id string, since, until time.Time) ([
 	for i := 0; i < maxPages; i++ {
 		r, err := h.H.AssistantMessages(ctx, p)
 		if err != nil {
-			return nil, mapErr(err)
+			return nil, mapMessageErr(err)
 		}
 		msgs = append(msgs, r.Messages...)
 		if r.NextSeq == nil || (p.AfterSeq != nil && *r.NextSeq <= *p.AfterSeq) {
@@ -209,6 +362,28 @@ func (h Hub) Messages(ctx context.Context, id string, since, until time.Time) ([
 		p.AfterSeq = &next
 	}
 	return fromMessages(msgs), nil
+}
+
+// mapMessageErr maps per-conversation assistant.messages RPC errors while preserving the underlying
+// *ext.Error in the error chain so callers can still inspect its error code via errors.As.
+// Platform logical refusals (including private_segment as well as transient missing_generation or
+// unavailable) share Code "bad_request" and wrap ErrReadRefused; daily proportional and retry guards
+// protect against dropping a day when bad_request refusals are transient or widespread.
+func mapMessageErr(err error) error {
+	var e *ext.Error
+	if errors.As(err, &e) {
+		switch e.Code {
+		case wire.AssistantErrorCodeAssistantOffline, wire.AssistantErrorCodeMachineOffline:
+			return fmt.Errorf("%w: %w", ErrAway, err)
+		case "bad_request", "forbidden", "refused", "conversation_deleted", wire.AssistantErrorCodeNotFound:
+			return fmt.Errorf("%w (%s): %w", ErrReadRefused, e.Code, err)
+		case wire.ErrorCodePermissionDenied:
+			return fmt.Errorf("%w: %w: %w", ErrReadRefused, ErrNoAccess, err)
+		case wire.ErrorCodeUnknownMethod, wire.ErrorCodeUnsupported:
+			return fmt.Errorf("%w: %w", ErrNoAccess, err)
+		}
+	}
+	return err
 }
 
 func mapErr(err error) error {

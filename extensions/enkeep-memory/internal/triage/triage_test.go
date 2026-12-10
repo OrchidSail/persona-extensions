@@ -19,7 +19,7 @@ func lines(ss ...string) []norm.Line {
 }
 
 func TestRules(t *testing.T) {
-	owner := []string{"Sam Rivera", "Sam"}
+	owner := []string{"Psi Synthex", "Psi"}
 	cases := []struct {
 		name   string
 		chat   Chat
@@ -58,9 +58,9 @@ func TestMentionWindowAndPrivate(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		ls = append(ls, "10:00 A: filler line")
 	}
-	ls[10] = "10:10 B: @Sam 看一下"
+	ls[10] = "10:10 B: @Psi 看一下"
 	ls[12] = "10:12 C: 工资条在附件"
-	d := Decide(Chat{Meta: kbsrc.Meta{ID: "g", Kind: "group"}, Lines: lines(ls...), OwnerNames: []string{"Sam"}},
+	d := Decide(Chat{Meta: kbsrc.Meta{ID: "g", Kind: "group"}, Lines: lines(ls...), OwnerNames: []string{"Psi"}},
 		Config{ActivityDays: 3, MentionWindow: 2, Private: []string{"工资"}})
 	if d.Action != Window || len(d.Shown) != 5 { // 2 readable lines before, the mention, 2 readable after (the private one skipped)
 		t.Fatalf("%s %d %v", d.Action, len(d.Shown), d.Shown)
@@ -83,7 +83,7 @@ func TestSmallDay(t *testing.T) {
 // The hub names its owner "用户" by default: a group where other people talk about "用户" (end users) all day is
 // not a group that mentions the owner. Only "@name" or the owner's real name counts, and generic words in the
 // owner's names never match, even when the configuration adds them.
-func TestR3IgnoresGenericOwnerNames(t *testing.T) {
+func TestOwnerMentionIgnoresGenericNames(t *testing.T) {
 	quiet := []string{
 		"10:00 A: 用户反馈登录慢",
 		"10:01 B: 用户说页面白屏",
@@ -97,17 +97,17 @@ func TestR3IgnoresGenericOwnerNames(t *testing.T) {
 		return Decide(Chat{Meta: kbsrc.Meta{ID: "g", Kind: "group", Relevance: 10}, Lines: lines(append(slices.Clone(quiet), extra...)...),
 			OwnerNames: names}, cfg)
 	}
-	if d := group([]string{"用户", "quillmoss"}); d.Rule == RMention {
+	if d := group([]string{"用户", "ownerq"}); d.Rule == RMention {
 		t.Fatalf("\"用户\" five times is not a mention of the owner: %s %s", d.Rule, d.Reason)
 	}
-	if d := group([]string{"用户", "quillmoss", "owner", "我"}); d.Rule == RMention {
+	if d := group([]string{"用户", "ownerq", "owner", "我"}); d.Rule == RMention {
 		t.Fatalf("generic owner_aliases (owner, 我) never match: %s", d.Rule)
 	}
-	if d := group([]string{"用户", "quillmoss"}, "10:07 B: @quillmoss 帮忙看下"); d.Rule != RMention || d.Action != Window {
-		t.Fatalf("an @-mention of the owner is R3: %s %s", d.Rule, d.Action)
+	if d := group([]string{"用户", "ownerq"}, "10:07 B: @ownerq 帮忙看下"); d.Rule != RMention || d.Action != Window {
+		t.Fatalf("an @-mention of the owner must count as an owner mention: %s %s", d.Rule, d.Action)
 	}
-	if d := group([]string{"用户", "quillmoss"}, "10:07 B: 这个问题问问 quillmoss 吧"); d.Rule != RMention {
-		t.Fatalf("the owner's real name written out is R3: %s", d.Rule)
+	if d := group([]string{"用户", "ownerq"}, "10:07 B: 这个问题问问 ownerq 吧"); d.Rule != RMention {
+		t.Fatalf("the owner's real name written out must count as an owner mention: %s", d.Rule)
 	}
 }
 
@@ -126,7 +126,7 @@ func TestPersonaConversationIncluded(t *testing.T) {
 	}
 }
 
-func TestEventsAndDocsTriageP02(t *testing.T) {
+func TestEventsAndDocsTriage(t *testing.T) {
 	tcfg := Config{ActivityDays: 3, MentionWindow: 2, AIMinRelevance: 60, Tiers: true, EngagedDays: 30}
 	cases := []struct {
 		name   string
@@ -158,8 +158,8 @@ func TestEventsAndDocsTriageP02(t *testing.T) {
 			name: "event 1:1 with attendee included as engaged",
 			chat: Chat{
 				Entity: "events",
-				Meta:   kbsrc.Meta{ID: "ev-3", Title: "1:1 with Avery", Relevance: 15},
-				Lines:  lines("标题：1:1 with Avery"),
+				Meta:   kbsrc.Meta{ID: "ev-3", Title: "1:1 with Quasar", Relevance: 15},
+				Lines:  lines("标题：1:1 with Quasar"),
 			},
 			rule: DEvent, action: Include, tier: TierEngaged,
 		},
@@ -227,7 +227,7 @@ func TestEventsAndDocsTriageP02(t *testing.T) {
 	}
 }
 
-func TestFinanceBillingMailTriageP11(t *testing.T) {
+func TestFinanceBillingMailTriage(t *testing.T) {
 	tcfg := Config{ActivityDays: 3, MentionWindow: 2, AIMinRelevance: 60, Tiers: true, EngagedDays: 30}
 	cases := []struct {
 		name   string

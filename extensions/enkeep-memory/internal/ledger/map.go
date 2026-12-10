@@ -22,6 +22,9 @@ import (
 //go:embed map.md
 var mapPrompt string
 
+//go:embed map_scoped.md
+var mapScopedPrompt string
+
 //go:embed map.schema.json
 var mapSchema []byte
 
@@ -30,38 +33,51 @@ const MapPromptVersion = "ledger_map/1"
 
 const (
 	defaultMapMaxCandidates = 120
-	defaultMapBatchSize     = 35
-	defaultMapMaxTokens     = 6000
+	defaultMapBatchSize     = 15
+	defaultMapMaxTokens     = 12000
 	defaultMapExistingCap   = 80
 	compactMaxRunes         = 65
 )
 
+// errUnreadableMapAnswer marks a model reply whose JSON cannot be parsed (for example,
+// truncated output on an oversized batch), distinct from transport, refusal, or
+// cancellation errors so Map can split batches or fall back deterministically.
+var errUnreadableMapAnswer = errors.New("ledger_map: answer not readable")
+
 // MapOptions configures a weekly or initial bootstrap ledger.Map pass.
 type MapOptions struct {
-	Model         model.Model // nil runs deterministic offline mapping and compaction
-	Tier          model.Tier  // defaults to model.Medium
-	Lang          string      // defaults to "zh-Hans"
-	Now           func() time.Time
-	AsOfDay       string // YYYY-MM-DD; defaults to now UTC date
-	MaxCandidates int    // defaults to 120
-	BatchSize     int    // defaults to 35
-	MaxTokens     int    // defaults to 6000
-	Force         bool   // ignore MappedSig unchanged check
-	Logf          func(format string, args ...any)
+	Model              model.Model // nil runs deterministic offline mapping and compaction
+	Tier               model.Tier  // defaults to model.Medium
+	Lang               string      // defaults to "zh-Hans"
+	Now                func() time.Time
+	AsOfDay            string  // YYYY-MM-DD; defaults to now UTC date
+	MaxCandidates      int     // defaults to 120
+	BatchSize          int     // defaults to 15
+	MaxTokens          int     // defaults to 12000
+	Force              bool    // ignore MappedSig unchanged check
+	ReadOnlyEntries    bool    // when true, never mutate st.Entries[*].LedgerRef; return updates in MapResult.LinkedRefs only
+	Policy             *Policy // nil uses DefaultPolicy() (shadow auto-promote + gated S6 backflow)
+	Logf               func(format string, args ...any)
+	ApplicabilityMerge string // off (default) | shadow | on (app/env coerce "on" to shadow)
+	StateDir           string // state dir for applicability-merge-shadow-ledger.jsonl and periodic sidecars
 }
 
 // MapResult summarizes one ledger.Map pass.
 type MapResult struct {
 	Candidates         int
+	Hydrated           int // already-mapped rules incrementally re-hydrated (0 LLM calls, separate from MaxCandidates)
 	Attached           int
 	Created            int
 	Merged             int
 	Compacted          int
 	Skipped            int
+	Refused            int // batches skipped due to model refusal in this map pass
 	ScriptContaminated int
 	Calls              int
 	SkippedUnchanged   bool
 	Proposals          []RuleProposal
+	LinkedRefs         map[string]string        // entry ID -> LedgerRule ID to sync back under store lock
+	ShadowManifest     *ShadowPromotionManifest // full shadow/active promotion audit manifest
 }
 
 type (
@@ -94,17 +110,20 @@ type (
 		Candidates []mapCandidateEntry `json:"candidates"`
 	}
 	mapAssignment struct {
-		EntryID     string `json:"entry_id"`
-		Action      string `json:"action"` // attach | new | skip
-		RuleID      string `json:"rule_id,omitempty"`
-		Rel         string `json:"rel,omitempty"`
-		Kind        string `json:"kind,omitempty"`
-		Scope       string `json:"scope,omitempty"`
-		Polarity    string `json:"polarity,omitempty"`
-		Text        string `json:"text,omitempty"`
-		CompactText string `json:"compact_text,omitempty"`
-		Exception   string `json:"exception,omitempty"`
-		Poles       []Pole `json:"poles,omitempty"`
+		EntryID            string `json:"entry_id"`
+		Action             string `json:"action"` // attach | new | skip
+		RuleID             string `json:"rule_id,omitempty"`
+		Rel                string `json:"rel,omitempty"`
+		Kind               string `json:"kind,omitempty"`
+		Scope              string `json:"scope,omitempty"`
+		Polarity           string `json:"polarity,omitempty"`
+		Text               string `json:"text,omitempty"`
+		CompactText        string `json:"compact_text,omitempty"`
+		Exception          string `json:"exception,omitempty"`
+		Poles              []Pole `json:"poles,omitempty"`
+		MemoryClass        string `json:"memory_class,omitempty"`        // v0.6: universal_contract | workflow_policy | env_procedure | ephemeral
+		PermissionPolarity string `json:"permission_polarity,omitempty"` // v0.6: grant_or_relax | restrict_or_verify | neutral
+		IsAdhocShell       bool   `json:"is_adhoc_shell,omitempty"`      // v0.6: true for one-off incident/troubleshooting shells
 	}
 	mapMerge struct {
 		KeepID      string   `json:"keep_id"`
@@ -165,45 +184,109 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 		tier = model.Medium
 	}
 
-	cands := mapCandidates(st, s, maxCands)
+	pol := DefaultPolicy()
+	if opt.Policy != nil {
+		pol = opt.Policy.Normalized()
+	}
+
+	// Queue 1: Incremental re-hydration for already-mapped entries whose updated timestamp or
+	// backing days/weeks/scene-types outpaced the rule. Runs deterministically with 0 LLM calls and NEVER
+	// consumes the MaxCandidates (120) quota reserved for new unmapped entries.
+	res.Hydrated = hydrateAlreadyMappedEntries(st, s)
+
+	// Queue 2: Unmapped new candidates (bounded by maxCands).
+	cands := mapCandidatesWithPolicy(st, s, maxCands, pol)
 	res.Candidates = len(cands)
 	needsCompact := hasRulesNeedingCompact(s)
 	sig := mapSignature(cands, s)
-	if !opt.Force && len(cands) == 0 && !needsCompact {
+	needsAutoPromote := hasPendingAutoPromotions(st, s, asOf, pol)
+	if !opt.Force && len(cands) == 0 && res.Hydrated == 0 && !needsCompact && !needsAutoPromote && s.MappedRefused == 0 {
 		res.SkippedUnchanged = true
 		return res, nil
 	}
-	if !opt.Force && s.MappedSig != "" && s.MappedSig == sig && !needsCompact {
+	if !opt.Force && s.MappedSig != "" && s.MappedSig == sig && res.Hydrated == 0 && !needsCompact && !needsAutoPromote && s.MappedRefused == 0 {
 		res.SkippedUnchanged = true
 		return res, nil
 	}
 
-	// Deterministic offline fallback when no model is supplied.
-	if opt.Model == nil {
-		for _, e := range cands {
-			ar := AccountFromEntry(s, e, "", asOf)
-			if ar.RuleID != "" {
-				e.LedgerRef = ar.RuleID
-			}
-			if ar.Created {
-				res.Created++
-			} else if ar.Matched {
-				res.Attached++
-			}
-			res.Proposals = append(res.Proposals, ar.Proposals...)
+	recordLink := func(e *entry.Entry, ruleID string) {
+		if e == nil || ruleID == "" {
+			return
 		}
-		res.Compacted += ensureDeterministicCompacts(s)
-		finalizeMapState(st, s, sig, asOf, res)
-		return res, nil
+		if res.LinkedRefs == nil {
+			res.LinkedRefs = map[string]string{}
+		}
+		res.LinkedRefs[e.ID] = ruleID
+		if !opt.ReadOnlyEntries {
+			e.LedgerRef = ruleID
+		}
 	}
 
-	// Model-assisted mapping & curation in bounded batches.
-	batches := chunkEntries(cands, batchSize)
-	if len(batches) == 0 && needsCompact {
-		// One compact/merge-only pass over existing rules.
-		batches = [][]*entry.Entry{nil}
+	accountDeterministic := func(e *entry.Entry) {
+		if e == nil {
+			return
+		}
+		ar := AccountFromEntryWithPolicy(s, st, e, "", asOf, pol)
+		if ar.Tombstoned {
+			res.Skipped++
+			return
+		}
+		if ar.RuleID != "" {
+			recordLink(e, ar.RuleID)
+		}
+		if ar.Created {
+			res.Created++
+		} else if ar.Matched {
+			res.Attached++
+		}
+		res.Proposals = append(res.Proposals, ar.Proposals...)
 	}
-	for _, batch := range batches {
+
+	mode := resolveApplicabilityMerge(opt.ApplicabilityMerge)
+	var shadowCol *ledgerShadowCollector
+
+	// Deterministic offline fallback when no model is supplied (or when only incremental hydration ran).
+	if opt.Model == nil || (len(cands) == 0 && !needsCompact) {
+		if mode == ApplicabilityMergeShadow {
+			shadowCol = newLedgerShadowCollector("map_offline")
+		}
+		for _, e := range cands {
+			accountDeterministic(e)
+		}
+		if mode == ApplicabilityMergeOn {
+			res.Compacted += ensureDeterministicCompactsScoped(s)
+		} else {
+			if mode == ApplicabilityMergeShadow {
+				for _, r := range s.Sorted(func(r *LedgerRule) bool {
+					return r.MergedInto == "" && r.Status.StandingEligible() && !r.UserEdited && strings.TrimSpace(r.CompactText) == ""
+				}) {
+					legacy := compactPolesText(r.Poles)
+					if legacy == "" {
+						legacy = clipRunes(strings.TrimSpace(r.Text), compactMaxRunes)
+					}
+					scoped := deterministicCompactScopedForRule(r)
+					shadowCol.recordFallback(r.ID, legacy, scoped)
+				}
+			}
+			res.Compacted += ensureDeterministicCompacts(s)
+			if mode == ApplicabilityMergeShadow {
+				shadowCol.flush(opt.StateDir, now(), opt.Logf)
+			}
+		}
+		finalizeMapState(st, s, sig, asOf, pol, res, opt.Logf)
+		return res, nil
+	}
+	if mode == ApplicabilityMergeShadow {
+		shadowCol = newLedgerShadowCollector("map_model")
+	}
+
+	// Model-assisted mapping & curation in bounded batches with adaptive halving
+	// and deterministic single-entry fallback when a reply is truncated or unreadable.
+	var processBatch func(batch []*entry.Entry) error
+	processBatch = func(batch []*entry.Entry) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		byID := map[string]*entry.Entry{}
 		in := mapInput{Language: lang}
 		for _, r := range s.Sorted(func(r *LedgerRule) bool {
@@ -225,7 +308,7 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 		}
 		for _, e := range batch {
 			byID[e.ID] = e
-			isViol := e.Facet == entry.Interaction && (strings.EqualFold(e.Type, "correction") || strings.TrimSpace(e.Rejected) != "")
+			isViol := e.Facet == entry.Interaction && strings.EqualFold(e.Type, "correction")
 			in.Candidates = append(in.Candidates, mapCandidateEntry{
 				ID:          e.ID,
 				Facet:       string(e.Facet),
@@ -237,20 +320,53 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 				Exception:   clipRunes(e.Exception, 80),
 				IsViolation: isViol,
 				Origin:      string(e.Origin),
-				Quotes:      entryQuotes(e, 2),
+				Quotes:      entryQuotes(st, e, 2),
 			})
 		}
 
-		out, contaminated, err := callMapWithPurityGuard(ctx, opt.Model, tier, lang, in, maxTok, res)
+		out, contaminated, err := callMapWithPurityGuard(ctx, opt.Model, tier, lang, in, maxTok, mode == ApplicabilityMergeOn, res)
 		res.ScriptContaminated += contaminated
-		if errors.Is(err, model.ErrRefused) {
-			if opt.Logf != nil {
-				opt.Logf("ledger map: model declined batch of %d candidates", len(batch))
-			}
-			continue
-		}
 		if err != nil {
-			return res, err
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				if errors.Is(err, ctxErr) {
+					return err
+				}
+				return ctxErr
+			}
+			if cause, ok := model.SplitCauseOf(err); ok {
+				if cause == model.SplitCauseRefused {
+					res.Refused++
+					if opt.Logf != nil {
+						opt.Logf("ledger map: model declined batch of %d candidates", len(batch))
+					}
+					return nil
+				}
+				err = fmt.Errorf("%w: %w", errUnreadableMapAnswer, err)
+			}
+			if errors.Is(err, errUnreadableMapAnswer) {
+				if len(batch) > 1 {
+					mid := len(batch) / 2
+					if opt.Logf != nil {
+						opt.Logf("ledger map: unreadable JSON for batch of %d, splitting into %d + %d (%v)", len(batch), mid, len(batch)-mid, err)
+					}
+					if err := processBatch(batch[:mid]); err != nil {
+						return err
+					}
+					return processBatch(batch[mid:])
+				}
+				if len(batch) == 1 {
+					if opt.Logf != nil {
+						opt.Logf("ledger map: unreadable JSON for single candidate %s, falling back to deterministic accounting (%v)", batch[0].ID, err)
+					}
+					accountDeterministic(batch[0])
+					return nil
+				}
+				if opt.Logf != nil {
+					opt.Logf("ledger map: unreadable JSON for compact-only batch, falling back to deterministic compacts (%v)", err)
+				}
+				return nil
+			}
+			return err
 		}
 
 		// Apply mappings (never trusting LLM counts; all counts come from Record()).
@@ -263,23 +379,78 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 			handled[e.ID] = true
 			switch m.Action {
 			case "skip":
+				if !opt.ReadOnlyEntries {
+					if m.IsAdhocShell {
+						entry.ApplyMemoryClassV06(e, entry.ClassEphemeral)
+					} else if mc, ok := entry.ParseMemoryClassV06(m.MemoryClass); ok {
+						entry.ApplyMemoryClassV06(e, mc)
+					}
+				}
 				res.Skipped++
 			case "attach":
+				if m.IsAdhocShell || strings.EqualFold(strings.TrimSpace(m.MemoryClass), string(entry.ClassEphemeral)) {
+					if !opt.ReadOnlyEntries {
+						entry.ApplyMemoryClassV06(e, entry.ClassEphemeral)
+					}
+					res.Skipped++
+					continue
+				}
 				rel := NormalizeRel(m.Rel)
 				if r := s.Resolve(m.RuleID); r != nil && r.Status != StatusRetired {
-					e.LedgerRef = r.ID
-					ar := AccountFromEntry(s, e, rel, asOf)
-					if ar.RuleID != "" {
-						e.LedgerRef = ar.RuleID
+					probe := *e
+					probe.LedgerRef = r.ID
+					ar := AccountFromEntryWithPolicy(s, st, &probe, rel, asOf, pol)
+					if ar.Tombstoned {
+						res.Skipped++
+						continue
 					}
+					targetID := r.ID
+					if ar.RuleID != "" {
+						targetID = ar.RuleID
+					}
+					if tr := s.Resolve(targetID); tr != nil && tr.PermissionPolarity != PermissionGrantOrRelax {
+						if pp := entry.ClassifyPermissionPolarity(tr.Text, m.PermissionPolarity); pp != "" {
+							if pp != PermissionGrantOrRelax || !grantHintBlockedByRestriction(tr.PermissionPolarity, tr.Text) {
+								tr.PermissionPolarity = pp
+							}
+						}
+					}
+					if !opt.ReadOnlyEntries {
+						if mc, ok := entry.ParseMemoryClassV06(m.MemoryClass); ok {
+							entry.ApplyMemoryClassV06(e, mc)
+						}
+					}
+					recordLink(e, targetID)
 					res.Attached++
 					res.Proposals = append(res.Proposals, ar.Proposals...)
 				} else {
 					res.Skipped++
 				}
 			case "new":
+				mc, mcOK := entry.ParseMemoryClassV06(m.MemoryClass)
+				if m.IsAdhocShell || mc == entry.ClassEphemeral || mc == entry.ClassEnvProcedure {
+					if !opt.ReadOnlyEntries {
+						if m.IsAdhocShell || mc == entry.ClassEphemeral {
+							entry.ApplyMemoryClassV06(e, entry.ClassEphemeral)
+						} else {
+							entry.ApplyMemoryClassV06(e, entry.ClassEnvProcedure)
+						}
+					}
+					res.Skipped++
+					continue
+				}
 				text := cleanModelText(m.Text, e.Shown(), lang, &res.ScriptContaminated)
 				compact := cleanModelText(m.CompactText, "", lang, &res.ScriptContaminated)
+				if mode == ApplicabilityMergeOn && compact != "" {
+					compact, _ = ensureConditionPreservingCompact(text, m.Exception, compact)
+				} else if mode == ApplicabilityMergeShadow && compact != "" {
+					scopedCompact, _ := ensureConditionPreservingCompact(text, m.Exception, compact)
+					ruleKey := m.RuleID
+					if ruleKey == "" {
+						ruleKey = e.ID
+					}
+					shadowCol.recordFallback(ruleKey, compact, scopedCompact)
+				}
 				kind, ok := ParseRuleKind(m.Kind)
 				if !ok {
 					kind = RuleKindOfEntry(e)
@@ -288,12 +459,25 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 				if m.Scope == "" {
 					scope = entryScopeString(e)
 				}
-				ev := buildEventFromEntry(e, kind, scope, NormalizePolarity(m.Polarity), text, compact, m.Exception, NormalizeRel(m.Rel))
-				ar := Record(s, ev, asOf)
+				ev := buildEventFromEntry(st, e, kind, scope, NormalizePolarity(m.Polarity), text, compact, m.Exception, NormalizeRel(m.Rel))
+				if mcOK {
+					ev.MemoryClassV06 = mc
+				}
+				if pp := resolveObservationPermissionPolarity("", text, m.PermissionPolarity); pp != "" {
+					ev.PermissionPolarity = pp
+				}
+				ar := RecordWithPolicy(s, ev, asOf, pol)
+				if ar.Tombstoned {
+					res.Skipped++
+					continue
+				}
 				if ar.RuleID != "" {
-					e.LedgerRef = ar.RuleID
-					if r := s.Rules[ar.RuleID]; r != nil && len(m.Poles) == 2 && !r.UserEdited {
-						r.Poles = cleanPoles(m.Poles)
+					recordLink(e, ar.RuleID)
+					if r := s.Resolve(ar.RuleID); r != nil {
+						HydrateFromEntry(r, st, e)
+					}
+					if !opt.ReadOnlyEntries && mcOK {
+						entry.ApplyMemoryClassV06(e, mc)
 					}
 				}
 				if ar.Created {
@@ -314,11 +498,69 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 			if keep == nil || keep.Status == StatusRetired {
 				continue
 			}
+			if mode == ApplicabilityMergeOn {
+				// Never auto-rewrite Poles without user reconciliation; emit PropRuleReconcile instead.
+				if len(mg.Poles) > 0 {
+					res.Proposals = append(res.Proposals, RuleProposal{
+						Kind:     PropRuleReconcile,
+						RuleID:   keep.ID,
+						OtherIDs: slices.Clone(mg.DropIDs),
+						Title:    "建议整合双端条件规则：" + clipRunes(keep.EffectiveText(), 42),
+						Detail:   mg.Reason,
+						Day:      dayPrefix(asOf),
+					})
+					continue
+				}
+				// Under applicability_merge=on, never let the model rewrite keep.Text
+				// or retire DropIDs in place; emit periodic evidence + suggestion only.
+				var validDrops []*LedgerRule
+				seenDrop := map[string]bool{}
+				for _, rawDropID := range mg.DropIDs {
+					dr := s.Resolve(rawDropID)
+					if dr == nil || dr.ID == keep.ID || dr.Status == StatusRetired || dr.UserEdited || seenDrop[dr.ID] {
+						continue
+					}
+					seenDrop[dr.ID] = true
+					validDrops = append(validDrops, dr)
+				}
+				if len(validDrops) > 0 {
+					recordLedgerMergeSuggestion(opt.StateDir, st, keep, validDrops, dayPrefix(asOf), mg.Reason, opt.Logf)
+				}
+				continue
+			}
 			mergedText := cleanModelText(mg.Text, "", lang, &res.ScriptContaminated)
 			compactText := cleanModelText(mg.CompactText, "", lang, &res.ScriptContaminated)
+			if mode == ApplicabilityMergeShadow && compactText != "" {
+				fullBase := mergedText
+				if fullBase == "" {
+					fullBase = keep.Text
+				}
+				exBase := strings.TrimSpace(mg.Exception)
+				if exBase == "" {
+					exBase = keep.Exception
+				}
+				scopedCompact, _ := ensureConditionPreservingCompact(fullBase, exBase, compactText)
+				shadowCol.recordFallback(keep.ID, compactText, scopedCompact)
+			}
+			// Never auto-rewrite Poles without user reconciliation; emit PropRuleReconcile instead.
+			if len(mg.Poles) > 0 {
+				res.Proposals = append(res.Proposals, RuleProposal{
+					Kind:     PropRuleReconcile,
+					RuleID:   keep.ID,
+					OtherIDs: slices.Clone(mg.DropIDs),
+					Title:    "建议整合双端条件规则：" + clipRunes(keep.EffectiveText(), 42),
+					Detail:   mg.Reason,
+					Day:      dayPrefix(asOf),
+				})
+				continue
+			}
 			before := countRetired(s)
-			if err := s.MergeRules(keep.ID, mg.DropIDs, mergedText, compactText, mg.Exception, mg.Poles, asOf); err == nil {
-				res.Merged += countRetired(s) - before
+			if err := s.MergeRules(keep.ID, mg.DropIDs, mergedText, compactText, mg.Exception, nil, asOf); err == nil {
+				retiredNow := countRetired(s) - before
+				res.Merged += retiredNow
+				if mode == ApplicabilityMergeShadow && retiredNow > 0 {
+					shadowCol.recordDeferredMerge(keep.ID)
+				}
 			}
 		}
 
@@ -332,19 +574,83 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 			if ct == "" {
 				continue
 			}
-			r.CompactText = clipRunes(ct, compactMaxRunes+15)
+			if mode == ApplicabilityMergeOn {
+				r.CompactText, _ = ensureConditionPreservingCompact(r.Text, r.Exception, ct)
+			} else {
+				legacy := clipRunes(ct, compactMaxRunes+15)
+				if mode == ApplicabilityMergeShadow {
+					scoped, _ := ensureConditionPreservingCompact(r.Text, r.Exception, ct)
+					shadowCol.recordFallback(r.ID, legacy, scoped)
+				}
+				r.CompactText = legacy
+			}
 			res.Compacted++
+		}
+		return nil
+	}
+
+	batches := chunkEntries(cands, batchSize)
+	if len(batches) == 0 && needsCompact {
+		// One compact/merge-only pass over existing rules.
+		batches = [][]*entry.Entry{nil}
+	}
+	for _, batch := range batches {
+		if err := processBatch(batch); err != nil {
+			return res, err
 		}
 	}
 
 	// Deterministic fallback compact text for any active/hard non-UserEdited rule still missing CompactText.
-	res.Compacted += ensureDeterministicCompacts(s)
-	finalizeMapState(st, s, sig, asOf, res)
+	if mode == ApplicabilityMergeOn {
+		res.Compacted += ensureDeterministicCompactsScoped(s)
+	} else {
+		if mode == ApplicabilityMergeShadow {
+			for _, r := range s.Sorted(func(r *LedgerRule) bool {
+				return r.MergedInto == "" && r.Status.StandingEligible() && !r.UserEdited && strings.TrimSpace(r.CompactText) == ""
+			}) {
+				legacy := compactPolesText(r.Poles)
+				if legacy == "" {
+					legacy = clipRunes(strings.TrimSpace(r.Text), compactMaxRunes)
+				}
+				scoped := deterministicCompactScopedForRule(r)
+				shadowCol.recordFallback(r.ID, legacy, scoped)
+			}
+		}
+		res.Compacted += ensureDeterministicCompacts(s)
+		if mode == ApplicabilityMergeShadow {
+			shadowCol.flush(opt.StateDir, now(), opt.Logf)
+		}
+	}
+	finalizeMapState(st, s, sig, asOf, pol, res, opt.Logf)
 	return res, nil
 }
 
-func finalizeMapState(st *store.State, s *State, sig, asOf string, res *MapResult) {
+func countLiveHardRules(s *State) int {
+	if s == nil {
+		return 0
+	}
+	n := 0
+	for _, r := range s.Rules {
+		if r != nil && r.MergedInto == "" && r.Status == StatusHard {
+			n++
+		}
+	}
+	return n
+}
+
+func finalizeMapState(st *store.State, s *State, sig, asOf string, pol Policy, res *MapResult, logf func(string, ...any)) {
 	RecomputeRecentViolations(s, asOf)
+	hardBefore := countLiveHardRules(s)
+	var promoted, deferred int
+	res.ShadowManifest, promoted, deferred = s.EvaluateAutoPromotionsBounded(st, asOf, pol, AutoPromoteMaxTotalPerPass, AutoPromoteMaxHardPerPass)
+	if logf != nil && pol.IsActive() {
+		promotedHard := countLiveHardRules(s) - hardBefore
+		logf("ledger map: auto-promotion promoted=%d hard=%d deferred=%d cap_total=%d cap_hard=%d",
+			promoted, promotedHard, deferred, AutoPromoteMaxTotalPerPass, AutoPromoteMaxHardPerPass)
+	}
+	if conflictProps := s.ResolveConflicts(st, asOf); len(conflictProps) > 0 {
+		res.Proposals = append(res.Proposals, conflictProps...)
+	}
 	var activeDays []string
 	if st != nil {
 		activeDays = st.ActiveDays
@@ -354,12 +660,186 @@ func finalizeMapState(st *store.State, s *State, sig, asOf string, res *MapResul
 			res.Proposals = append(res.Proposals, *prop)
 		}
 	}
-	s.MappedSig = sig
+	s.MappedRefused = res.Refused
+	// Do not advance MappedSig when any batch was skipped due to refusal in this run.
+	if res.Refused == 0 {
+		s.MappedSig = sig
+	}
 	s.MappedAt = asOf
 	s.UpdatedAt = asOf
 }
 
+// hasPendingAutoPromotions reports whether s currently holds any live proposed rule eligible
+// for automatic standing promotion in active mode, so rules deferred by a bounded prior pass
+// are re-evaluated on the next pass even when no new evidence arrived.
+func hasPendingAutoPromotions(st *store.State, s *State, asOf string, pol Policy) bool {
+	if s == nil || !pol.IsActive() || len(s.Rules) == 0 {
+		return false
+	}
+	for _, r := range s.Rules {
+		if r == nil || r.MergedInto != "" || r.Status != StatusProposed {
+			continue
+		}
+		if ok, _, _ := s.MeetsSchemeA(r, st, asOf); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// hydrateAlreadyMappedEntries replaces the v0.5 permanent alreadyMapped skip (map.go:459): any already-mapped
+// L0 entry whose Updated timestamp or days/weeks/scene-types outpace its rule is deterministically re-hydrated
+// into HydratedDays/HydratedWeeks/HydratedSceneTypes (0 LLM calls, never consumes the 120 new-candidate quota,
+// and never mutates legacy DistinctDays or counts).
+func hydrateAlreadyMappedEntries(st *store.State, s *State) int {
+	if st == nil || s == nil || len(s.Rules) == 0 {
+		return 0
+	}
+	rulesByBaseID := map[string][]*LedgerRule{}
+	addMapping := func(rawID string, r *LedgerRule) {
+		b := BaseEntryID(rawID)
+		if b == "" {
+			return
+		}
+		if !slices.Contains(rulesByBaseID[b], r) {
+			rulesByBaseID[b] = append(rulesByBaseID[b], r)
+		}
+	}
+	for _, r := range s.Sorted(func(r *LedgerRule) bool { return r.MergedInto == "" && r.Status.Live() }) {
+		for _, eid := range r.EvidenceIDs {
+			addMapping(eid, r)
+		}
+		for _, vid := range r.ViolationIDs {
+			addMapping(vid, r)
+		}
+	}
+	for _, e := range st.Entries {
+		if e == nil || !e.Live() || strings.TrimSpace(e.LedgerRef) == "" {
+			continue
+		}
+		if r := s.Resolve(e.LedgerRef); r != nil && r.Status.Live() {
+			addMapping(e.ID, r)
+		}
+	}
+
+	hydratedRules := map[string]bool{}
+	entryIDs := make([]string, 0, len(rulesByBaseID))
+	for id := range rulesByBaseID {
+		entryIDs = append(entryIDs, id)
+	}
+	sort.Strings(entryIDs)
+	for _, eid := range entryIDs {
+		e := st.Entries[eid]
+		if e == nil || !e.Live() {
+			continue
+		}
+		for _, r := range rulesByBaseID[eid] {
+			if needsRehydration(r, st, e) {
+				if HydrateFromEntry(r, st, e) {
+					hydratedRules[r.ID] = true
+				}
+			}
+		}
+	}
+	return len(hydratedRules)
+}
+
+func needsRehydration(r *LedgerRule, st *store.State, e *entry.Entry) bool {
+	if r == nil || e == nil {
+		return false
+	}
+	if dayPrefix(e.Updated) > dayPrefix(r.LastEvidenceAt) {
+		return true
+	}
+	for _, item := range expandEntryForHydration(st, e) {
+		for _, d := range item.ActiveDays {
+			if dp := dayPrefix(d); dp != "" && !slices.Contains(r.HydratedDays, dp) {
+				return true
+			}
+		}
+		for _, w := range item.ObservedUserWeeks {
+			if w != "" && !slices.Contains(r.HydratedWeeks, w) {
+				return true
+			}
+		}
+		for _, sc := range item.ObservedSceneTypes {
+			if sc != "" && !slices.Contains(r.HydratedSceneTypes, sc) {
+				return true
+			}
+		}
+		for _, ev := range item.Evidence {
+			if dp := dayPrefix(ev.Day); dp != "" && !slices.Contains(r.HydratedDays, dp) {
+				return true
+			}
+			if entry.IsNonS6UserQuoteEvidence(ev) {
+				if w := entry.ISOWeekOfDay(ev.Day); w != "" && !slices.Contains(r.HydratedWeeks, w) {
+					return true
+				}
+			}
+			if sc := entry.SceneTypeOfEvidence(ev); sc != "" && !slices.Contains(r.HydratedSceneTypes, sc) {
+				return true
+			}
+		}
+	}
+	if e.Grain == entry.Class && len(e.Evidence) == 0 {
+		need := false
+		workspaces := map[string]bool{}
+		visitClassMemberLeaves(st, e, func(q classLeafQuote) bool {
+			if q.Day != "" && !slices.Contains(r.HydratedDays, q.Day) {
+				need = true
+				return false
+			}
+			if w := entry.ISOWeekOfDay(q.Day); w != "" && !slices.Contains(r.HydratedWeeks, w) {
+				need = true
+				return false
+			}
+			if q.SceneType != "" && !slices.Contains(r.HydratedSceneTypes, q.SceneType) {
+				need = true
+				return false
+			}
+			if q.Workspace != "" {
+				workspaces[q.Workspace] = true
+			}
+			return true
+		})
+		if need {
+			return true
+		}
+		if len(workspaces) >= 2 && !slices.Contains(r.HydratedSceneTypes, entry.SceneMultiWorkspace) {
+			return true
+		}
+		if !slices.Contains(r.HydratedSceneTypes, entry.SceneCrossDomain) &&
+			hasDistinctCrossDomainEvents(st, []*entry.Entry{e}, []*entry.Entry{e}) {
+			return true
+		}
+	}
+	if e.Grain == entry.Abstract && len(e.Evidence) == 0 &&
+		e.MemberSummary != nil && e.MemberSummary.Ledger != nil && e.MemberSummary.Ledger.Hydrate != nil {
+		h := e.MemberSummary.Ledger.Hydrate
+		for _, dp := range h.Days {
+			if dp != "" && !slices.Contains(r.HydratedDays, dp) {
+				return true
+			}
+		}
+		for _, w := range h.Weeks {
+			if w != "" && !slices.Contains(r.HydratedWeeks, w) {
+				return true
+			}
+		}
+		for _, sc := range h.Scenes {
+			if sc != "" && !slices.Contains(r.HydratedSceneTypes, sc) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func mapCandidates(st *store.State, s *State, maxCands int) []*entry.Entry {
+	return mapCandidatesWithPolicy(st, s, maxCands, DefaultPolicy())
+}
+
+func mapCandidatesWithPolicy(st *store.State, s *State, maxCands int, pol Policy) []*entry.Entry {
 	if st == nil {
 		return nil
 	}
@@ -369,17 +849,23 @@ func mapCandidates(st *store.State, s *State, maxCands int) []*entry.Entry {
 			continue
 		}
 		for _, eid := range r.EvidenceIDs {
-			alreadyMapped[eid] = true
+			if b := BaseEntryID(eid); b != "" {
+				alreadyMapped[b] = true
+			}
 		}
 		for _, vid := range r.ViolationIDs {
-			alreadyMapped[vid] = true
+			if b := BaseEntryID(vid); b != "" {
+				alreadyMapped[b] = true
+			}
 		}
 		for _, cid := range r.CounterIDs {
-			alreadyMapped[cid] = true
+			if b := BaseEntryID(cid); b != "" {
+				alreadyMapped[b] = true
+			}
 		}
 	}
 	s6Eligible := map[string]bool{}
-	for _, e := range CorroboratedS6Candidates(st) {
+	for _, e := range CorroboratedS6CandidatesWithPolicy(st, pol) {
 		s6Eligible[e.ID] = true
 	}
 
@@ -388,7 +874,10 @@ func mapCandidates(st *store.State, s *State, maxCands int) []*entry.Entry {
 		if e == nil || !e.Live() || alreadyMapped[e.ID] {
 			continue
 		}
-		if entry.IsEphemeral(e) {
+		if s.IsLineageTombstoned(e.LedgerRef, append([]string{e.ID}, e.Members...), e.Shown()) {
+			continue
+		}
+		if entry.IsEphemeral(e) || entry.IsAdhocIncidentShell(e) || entry.IsAssistantReportingScript(e) {
 			continue
 		}
 		if entry.IsAssistantNote(e.Origin) && !s6Eligible[e.ID] {
@@ -397,22 +886,31 @@ func mapCandidates(st *store.State, s *State, maxCands int) []*entry.Entry {
 		if !isLedgerEligibleEntry(e) {
 			continue
 		}
-		if !entry.IsGuardrailExempt(e) && (entry.IsOpsRunbookEntry(e) || entry.ClassifyOpsRunbook(e)) {
-			continue
-		}
 		out = append(out, e)
+	}
+	violWeight := func(e *entry.Entry) int {
+		if strings.EqualFold(e.Type, "correction") {
+			return 1
+		}
+		return 0
 	}
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]
+		if va, vb := violWeight(a), violWeight(b); va != vb {
+			return va > vb
+		}
+		if len(a.ActiveDays) != len(b.ActiveDays) {
+			return len(a.ActiveDays) > len(b.ActiveDays)
+		}
+		if a.Count != b.Count {
+			return a.Count > b.Count
+		}
 		ao, bo := entry.IsTrueUserOwned(a), entry.IsTrueUserOwned(b)
 		if ao != bo {
 			return ao
 		}
 		if sa, sb := entry.Score(a), entry.Score(b); sa != sb {
 			return sa > sb
-		}
-		if a.Count != b.Count {
-			return a.Count > b.Count
 		}
 		return a.ID < b.ID
 	})
@@ -429,13 +927,19 @@ func isLedgerEligibleEntry(e *entry.Entry) bool {
 	if entry.IsGuardrailExempt(e) {
 		return true
 	}
-	if e.Facet == entry.Interaction && e.Predicate == "" {
-		return true
-	}
 	t := strings.ToLower(strings.TrimSpace(e.Type))
 	switch t {
 	case "guardrail", "boundary", "anti_misread", "cognitive_pattern", "communication_pattern":
 		return true
+	}
+	if e.Predicate != "" {
+		return false
+	}
+	// Open all four behavioral facets (Interaction, Judgement, Workflow, Tools)
+	// when classified as universal_contract or workflow_policy; env_procedure and ephemeral stay out.
+	if entry.IsWorkMethodFacet(e.Facet) {
+		mc := entry.ClassifyMemoryClassV06(e)
+		return mc == entry.ClassUniversalContract || mc == entry.ClassWorkflowPolicy
 	}
 	return false
 }
@@ -463,12 +967,18 @@ func mapSignature(cands []*entry.Entry, s *State) string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-func callMapWithPurityGuard(ctx context.Context, m model.Model, tier model.Tier, lang string, in mapInput, maxTok int, res *MapResult) (mapOutput, int, error) {
+func callMapWithPurityGuard(ctx context.Context, m model.Model, tier model.Tier, lang string, in mapInput, maxTok int, useScopedPrompt bool, res *MapResult) (mapOutput, int, error) {
 	body, _ := json.Marshal(in)
 	var out mapOutput
 	contaminated := 0
 	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return mapOutput{}, contaminated, err
+		}
 		sys := mapPrompt
+		if useScopedPrompt {
+			sys = mapScopedPrompt
+		}
 		if attempt == 1 {
 			sys += "\n\nCRITICAL RETRY: Your previous answer contained foreign script contamination. Write strictly in " + lang + " with zero stray Cyrillic, Arabic, Thai, Hangul, or other unexpected scripts."
 		}
@@ -486,7 +996,7 @@ func callMapWithPurityGuard(ctx context.Context, m model.Model, tier model.Tier,
 		}
 		out = mapOutput{}
 		if err := json.Unmarshal([]byte(extractJSON(resp.Text)), &out); err != nil {
-			return mapOutput{}, contaminated, fmt.Errorf("ledger_map: answer not readable: %w", err)
+			return mapOutput{}, contaminated, fmt.Errorf("%w: %w", errUnreadableMapAnswer, err)
 		}
 		if !outputHasScriptContamination(out, lang) {
 			return out, contaminated, nil
@@ -546,7 +1056,7 @@ func ensureDeterministicCompacts(s *State) int {
 	return n
 }
 
-func buildEventFromEntry(e *entry.Entry, kind RuleKind, scope, polarity, text, compact, exception, rel string) ObservationEvent {
+func buildEventFromEntry(st *store.State, e *entry.Entry, kind RuleKind, scope, polarity, text, compact, exception, rel string) ObservationEvent {
 	origin := OriginExtracted
 	userConfirmed := entry.IsTrueUserOwned(e)
 	switch {
@@ -565,53 +1075,73 @@ func buildEventFromEntry(e *entry.Entry, kind RuleKind, scope, polarity, text, c
 		origin = OriginCorroboratedClue
 		userConfirmed = false
 	}
-	day := e.Last
+	day := dayPrefix(e.Last)
 	scene := ""
 	quote := ""
+	var latestEv entry.Evidence
+	foundLatestEv := false
 	for i := len(e.Evidence) - 1; i >= 0; i-- {
 		ev := e.Evidence[i]
-		if day == "" && ev.Day != "" {
-			day = ev.Day
+		if !foundLatestEv && entry.IsNonS6UserQuoteEvidence(ev) {
+			latestEv = ev
+			foundLatestEv = true
 		}
-		if quote == "" && strings.TrimSpace(ev.Quote) != "" {
-			quote = ev.Quote
+		if day == "" && ev.Day != "" {
+			day = dayPrefix(ev.Day)
+		}
+		if quote == "" {
+			if q := st.QuoteOf(ev); strings.TrimSpace(q) != "" {
+				quote = q
+			}
 		}
 		if scene == "" && ev.Ref != "" {
 			scene = ev.Ref
 		}
 	}
+	if !foundLatestEv && len(e.Evidence) > 0 {
+		latestEv = e.Evidence[len(e.Evidence)-1]
+	}
 	if exception == "" {
 		exception = e.Exception
 	}
-	isViolation := e.Facet == entry.Interaction &&
-		(strings.EqualFold(e.Type, "correction") || strings.TrimSpace(e.Rejected) != "")
+	isViolation := entry.IsWorkMethodFacet(e.Facet) &&
+		strings.EqualFold(e.Type, "correction")
 	return ObservationEvent{
-		EntryID:         e.ID,
-		LedgerRef:       e.LedgerRef,
-		Rel:             rel,
-		Kind:            kind,
-		Scope:           scope,
-		Polarity:        polarity,
-		Text:            text,
-		CompactText:     compact,
-		Exception:       exception,
-		Day:             day,
-		Scene:           scene,
-		Quote:           quote,
-		Origin:          origin,
-		Hard:            (e.Seed != nil && e.Seed.Hard && origin == OriginSeedConfirmed) || e.Pinned,
-		GuardrailExempt: entry.IsGuardrailExempt(e) || kind == KindGuardrail,
-		Categories:      e.Cats(),
-		OriginSpace:     e.OriginSpace,
-		IsViolation:     isViolation,
-		UserConfirmed:   userConfirmed,
+		EntryID:            e.ID,
+		LedgerRef:          e.LedgerRef,
+		Rel:                rel,
+		Kind:               kind,
+		Scope:              scope,
+		Polarity:           polarity,
+		Text:               text,
+		CompactText:        compact,
+		Exception:          exception,
+		Day:                day,
+		Scene:              scene,
+		Quote:              quote,
+		Origin:             origin,
+		Hard:               (e.Seed != nil && e.Seed.Hard && origin == OriginSeedConfirmed) || e.Pinned,
+		GuardrailExempt:    entry.IsGuardrailExempt(e) || kind == KindGuardrail,
+		Categories:         e.Cats(),
+		OriginSpace:        e.OriginSpace,
+		IsViolation:        isViolation,
+		UserConfirmed:      userConfirmed,
+		Source:             latestEv.Source,
+		SessionClass:       latestEv.SessionClass,
+		Authority:          latestEv.Authority,
+		Role:               latestEv.Role,
+		Workspace:          latestEv.Workspace,
+		Domain:             e.Domain,
+		MemoryClassV06:     entry.ClassifyMemoryClassV06(e),
+		PermissionPolarity: entry.ClassifyEntryPermissionPolarity(e, ""),
+		IsAdhocShell:       entry.IsAdhocIncidentShell(e),
 	}
 }
 
-func entryQuotes(e *entry.Entry, limit int) []string {
+func entryQuotes(st *store.State, e *entry.Entry, limit int) []string {
 	var out []string
 	for _, ev := range e.Evidence {
-		q := strings.TrimSpace(ev.Quote)
+		q := strings.TrimSpace(st.QuoteOf(ev))
 		if q != "" && !ev.Reported && !slices.Contains(out, q) {
 			out = append(out, clipRunes(q, 100))
 			if len(out) >= limit {

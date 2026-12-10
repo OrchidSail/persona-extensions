@@ -126,3 +126,68 @@ func TestHubPageWithStandingUnchanged(t *testing.T) {
 		}
 	}
 }
+
+// Admission first + shared 4K/16K compact base: building the hub's pool from admitted entries only
+// gives the exact same items, order, and counts as building the full pool and filtering afterwards, at both 4K and
+// 16K budgets and with a tight bound, while sharing one compact base across both budgets.
+func TestHubPoolAdmissionFirstMatchesFullBuild(t *testing.T) {
+	st := state()
+	for _, most := range []int{hubPoolMost, 2} {
+		old := hubPoolMost
+		hubPoolMost = most
+		ClearPagePoolCache()
+		for _, room := range []int{ClampResidentBytes(4096), ClampResidentBytes(16384)} {
+			_, fullAll, _ := hubRead(t, func(p Params) (Result, Counts, error) {
+				p.ResidentBytes = room
+				return PageWith(st, nil, nil, p)
+			}, 200)
+			_, hubAll, _ := hubRead(t, func(p Params) (Result, Counts, error) {
+				p.ResidentBytes = room
+				return HubPageWith(st, nil, nil, p)
+			}, 200)
+			_, hubCounts, err := HubPageWith(st, nil, nil, Params{Contribution: "memory", Limit: 200, ResidentBytes: room})
+			if err != nil {
+				t.Fatalf("HubPageWith: %v", err)
+			}
+			var want []Entry
+			var wantWithheld, wantCapped int
+			for _, e := range fullAll {
+				if !e.Standing && e.Status != "active" {
+					wantWithheld++
+					continue
+				}
+				if len(want) == most {
+					wantCapped++
+					continue
+				}
+				want = append(want, e)
+			}
+			if len(hubAll) != len(want) {
+				t.Fatalf("most %d room %d: %d items, want %d", most, room, len(hubAll), len(want))
+			}
+			for i := range want {
+				if hubAll[i].ID != want[i].ID || hubAll[i].Text != want[i].Text || hubAll[i].Rank != want[i].Rank || hubAll[i].Standing != want[i].Standing {
+					t.Fatalf("most %d room %d: item %d = %+v, want %+v", most, room, i, hubAll[i], want[i])
+				}
+			}
+			if hubCounts.Withheld != wantWithheld || hubCounts.Capped != wantCapped || hubCounts.Entries != len(want) {
+				t.Fatalf("most %d room %d: counts %+v, want entries=%d withheld=%d capped=%d", most, room, hubCounts, len(want), wantWithheld, wantCapped)
+			}
+		}
+		// Verify 4K and 16K hub views share a single compact poolBase in pagePoolCache.
+		pagePoolCache.mu.RLock()
+		hubBases := 0
+		hubViews := 0
+		for _, be := range pagePoolCache.bases {
+			if be.base.key.hub {
+				hubBases++
+				hubViews = len(be.views)
+			}
+		}
+		pagePoolCache.mu.RUnlock()
+		if hubBases != 1 || hubViews != 2 {
+			t.Fatalf("most %d: expected 1 shared hub poolBase with 2 room views (4K/16K), got bases=%d views=%d", most, hubBases, hubViews)
+		}
+		hubPoolMost = old
+	}
+}

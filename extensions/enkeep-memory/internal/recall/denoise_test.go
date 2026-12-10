@@ -9,9 +9,9 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
-// Synthetic anonymized fixtures only.
+// synthetic fixtures only.
 
-// TestRecallDenoisingNearDupWeakTriplesGenericAndDecisionSupersede verifies §6.4 & §7.2 (Block 4 test point 5):
+// TestRecallDenoisingNearDupWeakTriplesGenericAndDecisionSupersede verifies recall denoising:
 //  1. Jaccard >= 0.60 near-duplicate folding keeps 1 representative preferring higher authority / recency.
 //  2. Weak relation triples (about, same_circle, stale passing edges, "X 和 self 合作", bare "X 和 Y 合作") are filtered.
 //  3. Generic entities ("记忆插件", "self", "用户", "同事") and pure hex short strings ("a1b2c3d4", "deadbeef") never trigger 1-hop expansion.
@@ -27,24 +27,24 @@ func TestRecallDenoisingNearDupWeakTriplesGenericAndDecisionSupersede(t *testing
 			// 1. Three Jaccard >= 0.60 near-duplicates: low-auth older, mid-auth older, high-auth newer user-owned.
 			"dup-ai-old": {
 				ID: "dup-ai-old", Facet: entry.Interaction, Status: entry.Stable, Count: 5, Last: "2026-10-10",
-				Text:   "星云网关发版前必须执行集成回归验证并保留完整日志",
-				Object: "星云网关",
+				Text:   "示例服务发版前必须执行集成回归验证并保留完整日志",
+				Object: "示例服务",
 				Evidence: []entry.Evidence{
 					{Source: entry.SrcAgent, Authority: entry.AuthAIInferred, Day: "2026-10-10", Who: entry.WhoSelf},
 				},
 			},
 			"dup-mid-old": {
 				ID: "dup-mid-old", Facet: entry.Interaction, Status: entry.Stable, Count: 4, Last: "2026-11-01",
-				Text:   "星云网关发版前必须执行集成回归验证并保留日志",
-				Object: "星云网关",
+				Text:   "示例服务发版前必须执行集成回归验证并保留日志",
+				Object: "示例服务",
 				Evidence: []entry.Evidence{
 					{Source: entry.SrcChat, Authority: entry.AuthReportedByOther, Day: "2026-11-01", Who: "other"},
 				},
 			},
 			"dup-user-new": {
 				ID: "dup-user-new", Facet: entry.Interaction, Origin: entry.SelfReport, Status: entry.Stable, Count: 2, Last: "2026-11-28",
-				Text:   "星云网关发版前必须执行集成回归验证并保留完整测试日志",
-				Object: "星云网关",
+				Text:   "示例服务发版前必须执行集成回归验证并保留完整测试日志",
+				Object: "示例服务",
 				Evidence: []entry.Evidence{
 					{Source: entry.SrcAssistant, Authority: entry.AuthDirectSelfStatement, Day: "2026-11-28", Who: entry.WhoSelf},
 				},
@@ -61,15 +61,15 @@ func TestRecallDenoisingNearDupWeakTriplesGenericAndDecisionSupersede(t *testing
 			},
 			"weak-stale-wait": {
 				ID: "weak-stale-wait", Facet: entry.World, Predicate: "waiting_on", Status: entry.Stable, Count: 3, Last: "2026-10-01",
-				Subject: "星云网关", Target: "占位同事甲", Text: "星云网关 waiting_on 占位同事甲 审批",
+				Subject: "示例服务", Target: "占位同事甲", Text: "示例服务 waiting_on 占位同事甲 审批",
 			},
 			"weak-about": {
 				ID: "weak-about", Facet: entry.World, Predicate: "about", Status: entry.Stable, Count: 3, Last: "2026-11-28",
-				Subject: "占位同事甲", Target: "星云网关", Text: "占位同事甲 about 星云网关",
+				Subject: "占位同事甲", Target: "示例服务", Text: "占位同事甲 about 示例服务",
 			},
 			"strong-collab": {
 				ID: "strong-collab", Facet: entry.World, Predicate: "collaborates_with", Status: entry.Stable, Count: 3, Last: "2026-11-28",
-				Subject: "占位同事甲", Target: "占位同事乙", Text: "占位同事甲与占位同事乙共同负责星云网关灰度发布与容灾演练",
+				Subject: "占位同事甲", Target: "占位同事乙", Text: "占位同事甲与占位同事乙共同负责示例服务灰度发布与容灾预案",
 			},
 
 			// 3. Same-topic old fact vs newer decision.
@@ -85,7 +85,7 @@ func TestRecallDenoisingNearDupWeakTriplesGenericAndDecisionSupersede(t *testing
 			// 4. Private people evaluation entry (opt-in only).
 			"priv-eval": {
 				ID: "priv-eval", Facet: entry.People, Part: entry.PartUserEval, Status: entry.Stable, Count: 2, Last: "2026-11-26",
-				Person: "person:p1", Text: "占位同事甲沟通时看重数据指标且决策果断",
+				Person: "person:p1", Text: "占位同事甲的阳台番茄长势好且藤架结实",
 				Categories: []entry.Category{{Name: entry.CatRelationships, By: entry.ByModel}},
 			},
 		},
@@ -96,7 +96,7 @@ func TestRecallDenoisingNearDupWeakTriplesGenericAndDecisionSupersede(t *testing
 				"n-gen-3":  {ID: "n-gen-3", Type: "person", Name: "同事", Status: "active"},
 				"n-hex-1":  {ID: "n-hex-1", Type: "project", Name: "a1b2c3d4", Status: "active"},
 				"n-hex-2":  {ID: "n-hex-2", Type: "project", Name: "deadbeef", Status: "active"},
-				"n-real-1": {ID: "n-real-1", Type: "project", Name: "星云网关", Status: "active"},
+				"n-real-1": {ID: "n-real-1", Type: "project", Name: "示例服务", Status: "active"},
 				"n-real-2": {ID: "n-real-2", Type: "person", Name: "占位同事甲", Status: "active"},
 			},
 			Assertions: map[string]*store.Assertion{
@@ -111,7 +111,7 @@ func TestRecallDenoisingNearDupWeakTriplesGenericAndDecisionSupersede(t *testing
 	}
 
 	// 1. Near-duplicate folding: 3 near-duplicates collapse to 1, selecting higher-authority newer dup-user-new.
-	dupRes := Search(st, Query{Text: "星云网关 发版 集成回归验证"})
+	dupRes := Search(st, Query{Text: "示例服务 发版 集成回归验证"})
 	var dupHits []string
 	for _, h := range dupRes.Hits {
 		if strings.HasPrefix(h.ID, "dup-") {
@@ -123,7 +123,7 @@ func TestRecallDenoisingNearDupWeakTriplesGenericAndDecisionSupersede(t *testing
 	}
 
 	// 2. Weak relation triples filtered out, substantive collaboration retained.
-	weakRes := Search(st, Query{Text: "占位同事甲 合作 星云网关"})
+	weakRes := Search(st, Query{Text: "占位同事甲 合作 示例服务"})
 	for _, h := range weakRes.Hits {
 		for _, bad := range []string{"weak-self-collab", "weak-bare-collab", "weak-stale-wait", "weak-about"} {
 			if h.ID == bad {
@@ -167,15 +167,15 @@ func TestRecallDenoisingNearDupWeakTriplesGenericAndDecisionSupersede(t *testing
 	}
 
 	// 5. Private people opt-in gate: withheld unless BOTH IncludePrivatePeople=true AND Categories includes "relationships".
-	privDefault := Search(st, Query{Text: "占位同事甲 数据指标", Categories: []string{entry.CatRelationships}})
+	privDefault := Search(st, Query{Text: "占位同事甲 阳台番茄", Categories: []string{entry.CatRelationships}})
 	if slices.ContainsFunc(privDefault.Hits, func(h Hit) bool { return h.ID == "priv-eval" }) {
 		t.Error("private people eval must stay withheld when IncludePrivatePeople=false")
 	}
-	privNoCat := Search(st, Query{Text: "占位同事甲 数据指标", IncludePrivatePeople: true})
+	privNoCat := Search(st, Query{Text: "占位同事甲 阳台番茄", IncludePrivatePeople: true})
 	if slices.ContainsFunc(privNoCat.Hits, func(h Hit) bool { return h.ID == "priv-eval" }) {
 		t.Error("private people eval must stay withheld when relationships category is not named")
 	}
-	privOptIn := Search(st, Query{Text: "占位同事甲 数据指标", Categories: []string{entry.CatRelationships}, IncludePrivatePeople: true})
+	privOptIn := Search(st, Query{Text: "占位同事甲 阳台番茄", Categories: []string{entry.CatRelationships}, IncludePrivatePeople: true})
 	if !slices.ContainsFunc(privOptIn.Hits, func(h Hit) bool { return h.ID == "priv-eval" }) {
 		t.Fatalf("private people eval should be returned when IncludePrivatePeople=true and relationships named: %+v", privOptIn.Hits)
 	}

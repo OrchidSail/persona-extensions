@@ -4,7 +4,6 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -68,8 +67,7 @@ type (
 	}
 )
 
-// Reconcile runs one global Sonnet reconciliation pass over all used principles and universal contracts in s
-// (v0.4.0 §1.4 Stage 2):
+// Reconcile runs one global model reconciliation pass over all used principles and universal contracts in s:
 //  1. Deterministic proper-noun/ops guard routes any lingering ops-bound pattern to KindOpsRunbook;
 //  2. Single Sonnet call merges synonymous duplicates, collapses opposing tensions into a single pattern with Poles,
 //     and reclassifies misplaced ops/contract items.
@@ -93,7 +91,13 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 			p.Hard = false
 			p.Reason = "ops_runbook: proper-noun/tool guard"
 			p.UpdatedAt = now
-			recount(st, p, cutoff)
+			if r.applicabilityMergeMode() == ApplicabilityMergeOn {
+				// The stock is recounted by the legacy rules with categories and
+				// source space that may only narrow.
+				recountLegacyOn(st, p, cutoff)
+			} else {
+				recount(st, p, cutoff)
+			}
 			touched = union(touched, p.ID)
 			run.Counts["reconcile_ops_diverted"]++
 		}
@@ -131,12 +135,20 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 
 	var out reconcileOutput
 	err := r.call(ctx, run, "reconcile", model.Medium, reconcilePrompt, reconcileSchema, in, reconcileMaxTokens, &out)
-	if errors.Is(err, model.ErrRefused) {
-		run.Counts["reconcile_refused"]++
+	if cause, ok := model.SplitCauseOf(err); ok {
+		if cause == model.SplitCauseRefused {
+			run.Counts["reconcile_refused"]++
+		} else {
+			run.Counts["reconcile_unreadable"]++
+		}
 		return touched, nil
 	}
 	if err != nil {
 		return touched, err
+	}
+	if r.applicabilityMergeMode() == ApplicabilityMergeOn {
+		r.reconcileSuggest(st, run, local, out, now)
+		return touched, nil
 	}
 
 	mergeInto := func(keep, x *Pattern, reason string) {
@@ -208,6 +220,9 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 		}
 		touched = union(touched, keep.ID)
 		run.Counts["reconcile_merged"] += n
+		if run.shadow != nil {
+			run.shadow.avoided("reconcile_merge", keep.ID)
+		}
 	}
 
 	// 2. Opposing tension resolution into one structured pattern with Poles.
@@ -252,6 +267,9 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 		}
 		touched = union(touched, keep.ID)
 		run.Counts["reconcile_tensions"]++
+		if run.shadow != nil {
+			run.shadow.avoided("reconcile_tension", keep.ID)
+		}
 	}
 
 	// 3. Reclassify misplaced ops/contract items.
@@ -291,8 +309,61 @@ func (r *Runner) Reconcile(ctx context.Context, st *store.State, s *State, run *
 		}
 		touched = union(touched, p.ID)
 		run.Counts["reconcile_reclassified"]++
+		if run.shadow != nil {
+			run.shadow.avoided("reconcile_reclassify", p.ID)
+		}
 	}
 
 	_ = json.RawMessage(nil)
 	return touched, nil
+}
+
+// reconcileSuggest is the reconciliation outcome under on: merges, tensions
+// and reclassifications are written as suggestions; no pattern is changed.
+func (r *Runner) reconcileSuggest(st *store.State, run *Run, local map[string]*Pattern, out reconcileOutput, now string) {
+	pass, day := passOf(run), dayOfStamp(now)
+	group := func(keep *Pattern, merge []string) (related, evIDs []string) {
+		evIDs = union(evIDs, keep.EvidenceIDs...)
+		for _, mid := range merge {
+			x := local[mid]
+			if x == nil || x == keep || x.Lifecycle == Retired {
+				continue
+			}
+			related = union(related, x.ID)
+			evIDs = union(evIDs, x.EvidenceIDs...)
+		}
+		return related, evIDs
+	}
+	for _, g := range out.Merges {
+		keep := local[g.Keep]
+		if keep == nil || keep.Lifecycle == Retired {
+			continue
+		}
+		related, evIDs := group(keep, g.Merge)
+		if len(related) == 0 {
+			continue
+		}
+		r.emit(run, "reconcile", st, periodicEmit{Pass: pass, Period: run.Period, Day: day, TargetID: keep.ID,
+			EvidenceIDs: evIDs, Summary: "reconcile synonym merge candidate", Action: "reconcile_merge",
+			RelatedIDs: related, Reason: g.Reason})
+	}
+	for _, g := range out.Tensions {
+		keep := local[g.Keep]
+		if keep == nil || keep.Lifecycle == Retired || len(cleanPoles(g.Poles)) < 2 {
+			continue
+		}
+		related, evIDs := group(keep, g.Merge)
+		r.emit(run, "reconcile", st, periodicEmit{Pass: pass, Period: run.Period, Day: day, TargetID: keep.ID,
+			EvidenceIDs: evIDs, Summary: "reconcile tension candidate", Action: "reconcile_tension",
+			RelatedIDs: related, Reason: g.Reason})
+	}
+	for _, rc := range out.Reclassify {
+		p := local[rc.ID]
+		if p == nil || p.Lifecycle == Retired || (rc.TargetKind != KindOpsRunbook && rc.TargetKind != KindContract) {
+			continue
+		}
+		r.emit(run, "reconcile", st, periodicEmit{Pass: pass, Period: run.Period, Day: day, TargetID: p.ID,
+			EvidenceIDs: p.EvidenceIDs, Summary: "reconcile reclassification candidate", Action: "reconcile_reclassify",
+			Reason: rc.Reason})
+	}
 }

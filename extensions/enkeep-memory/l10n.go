@@ -289,6 +289,8 @@ func (t tr) ledgerKindTag(k ledger.RuleKind, status ledger.RuleStatus) string {
 		return t.s("[界]", "[Guardrail]")
 	case ledger.KindCognitivePattern:
 		return t.s("[画]", "[Cognitive]")
+	case ledger.KindPrinciple:
+		return t.s("[原]", "[Principle]")
 	default:
 		return t.s("[契]", "[Rule]")
 	}
@@ -300,6 +302,8 @@ func (t tr) ledgerKindLabel(k ledger.RuleKind) string {
 		return t.s("防误读边界", "Anti-misread guardrail")
 	case ledger.KindCognitivePattern:
 		return t.s("沟通与认知模式", "Cognitive pattern")
+	case ledger.KindPrinciple:
+		return t.s("跨事原则", "Cross-event principle")
 	default:
 		return t.s("协作规则", "Collaboration rule")
 	}
@@ -343,6 +347,10 @@ func (t tr) exitReasonLabel(r string) string {
 	switch r {
 	case entry.ExitReasonBudgetFull:
 		return t.s("常驻预算已满", "resident budget full")
+	case entry.ExitReasonLineOverBudget:
+		return t.s("单行超长整行略去", "line over byte budget")
+	case entry.ExitReasonEmptyBody:
+		return t.s("正文为空略去", "empty line body")
 	case entry.ExitReasonSensitiveSceneGated:
 		return t.s("敏感分类按场景隔离", "sensitive scene-gated")
 	case entry.ExitReasonOpsRunbookRecallOnly:
@@ -357,6 +365,18 @@ func (t tr) exitReasonLabel(r string) string {
 		return t.s("仅来自未授信 Agent 会话", "untrusted agent session only")
 	case entry.ExitReasonEphemeralExpired:
 		return t.s("短期动态已过期", "ephemeral expired")
+	case entry.ExitReasonApplicabilityNoSend:
+		return t.s("适用条件不放行", "not sendable under applicability")
+	case entry.ExitReasonApplicabilityExpired:
+		return t.s("已过适用期", "applicability window expired")
+	case entry.ExitReasonPlaceMismatch:
+		return t.s("不在适用地点", "outside applicable place")
+	case entry.ExitReasonPlaceCorrected:
+		return t.s("已被纠正为此处不适用", "corrected not applicable here")
+	case entry.ExitReasonActorMismatch:
+		return t.s("执行者不符", "outside applicable actor")
+	case entry.ExitReasonActorCorrected:
+		return t.s("已被纠正为此执行者不适用", "corrected not applicable for actor")
 	}
 	if r == "" {
 		return "—"

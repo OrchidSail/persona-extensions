@@ -135,7 +135,7 @@ func (a SpeakerAuthority) IsTrusted() bool {
 	return false
 }
 
-// ClockKind identifies which of the three lifecycle clocks governs an entry or ledger/portrait item (v0.5 §2.4).
+// ClockKind identifies which of the three lifecycle clocks governs an entry or ledger/portrait item.
 type ClockKind string
 
 const (
@@ -182,7 +182,7 @@ const (
 	// SeedTrustHypothesis marks a historical/imported hypothesis that must stay proposed until user confirmation.
 	SeedTrustHypothesis = "hypothesis"
 
-	// Contact PortraitTier values for Focus Roster tiering (v0.5 §5.2).
+	// Contact PortraitTier values for Focus Roster tiering.
 	PortraitTierFocus    = "focus"
 	PortraitTierStandard = "standard"
 	PortraitTierNormal   = "normal"
@@ -236,12 +236,12 @@ func IsFocusContact(c *Contact) bool {
 func DefaultClockKind(kind string, facet Facet, memClass MemoryClass) ClockKind {
 	k := strings.ToLower(strings.TrimSpace(kind))
 
-	// Explicit ephemeral, ops-runbook, or unconfirmed hypothesis markers always take Clock C.
-	if memClass == ClassEphemeral || memClass == ClassOpsRunbook {
+	// Explicit ephemeral, ops-runbook, env-procedure, or unconfirmed hypothesis markers always take Clock C.
+	if memClass == ClassEphemeral || memClass == ClassOpsRunbook || memClass == ClassEnvProcedure {
 		return ClockEphemeral
 	}
 	switch k {
-	case "ephemeral", "ops_runbook", "runbook", "status", "hypothesis", "inferred":
+	case "ephemeral", "ops_runbook", "env_procedure", "runbook", "status", "hypothesis", "inferred":
 		return ClockEphemeral
 	}
 
@@ -378,11 +378,12 @@ func isUntrustedAgentEvidence(ev Evidence) bool {
 	return ev.Source == SrcAgent || ev.Source == SrcTools
 }
 
-// Shared ledger rule kind and status constants consumed by internal/ledger and internal/memsrc (v0.5 §2.2).
+// Shared ledger rule kind and status constants consumed by internal/ledger and internal/memsrc.
 const (
 	LedgerKindRule             = "rule"
 	LedgerKindGuardrail        = "guardrail"
 	LedgerKindCognitivePattern = "cognitive_pattern"
+	LedgerKindPrinciple        = "principle" // v0.7: cross-event principle migrated from the overview ([原])
 
 	LedgerStatusProposed = "proposed"
 	LedgerStatusActive   = "active"
@@ -391,31 +392,49 @@ const (
 	LedgerStatusRetired  = "retired"
 )
 
+// LedgerPole is one conditional branch of a two-pole ledger rule carried on
+// ResidentLedgerItem so downstream exit formatting consumes structured poles
+// directly without reparsing a flattened string.
+type LedgerPole struct {
+	When   string `json:"when"`
+	Choice string `json:"choice"`
+}
+
 // ResidentLedgerItem is a lightweight read-only projection of a ledger rule passed into memsrc
-// so resident compilation and ExitTrace stay free of circular imports (v0.5 §2.2, §6.2, §7.2).
+// so resident compilation and ExitTrace stay free of circular imports.
 type ResidentLedgerItem struct {
-	ID              string   `json:"id"`
-	Kind            string   `json:"kind"`                       // rule | guardrail | cognitive_pattern
-	Scope           string   `json:"scope,omitempty"`            // "global" | "project:<name>" | "runtime:<name>"
-	Polarity        string   `json:"polarity,omitempty"`         // act | check | communicate | route
-	Text            string   `json:"text"`                       // full canonical rule wording
-	CompactText     string   `json:"compact_text,omitempty"`     // curated compact wording for resident compilation
-	Exception       string   `json:"exception,omitempty"`        // explicit exception clause, when any
-	Status          string   `json:"status"`                     // proposed | active | hard | demoted | retired
-	Origin          string   `json:"origin,omitempty"`           // extracted | seed_confirmed | user_authored | corroborated_clue
-	HardReason      string   `json:"hard_reason,omitempty"`      // user_confirmed | violation_promoted | seed_hard
-	GuardrailExempt bool     `json:"guardrail_exempt,omitempty"` // true only for pure interaction guardrails
-	EvidenceCount   int      `json:"evidence_count,omitempty"`   // total supporting evidence count
-	ViolationCount  int      `json:"violation_count,omitempty"`  // total recorded violations
-	RecentViol14d   int      `json:"recent_violations_14d,omitempty"`
-	CounterCount    int      `json:"counter_count,omitempty"`     // total recorded counter-examples
-	CoveredIDs      []string `json:"covered_ids,omitempty"`       // L0 entry or seed IDs covered by this rule
-	Categories      []string `json:"categories,omitempty"`        // sensitive categories, empty for general/guardrail-exempt
-	OriginSpace     string   `json:"origin_space,omitempty"`      // originating space slug, empty for main space
-	Subjects        []string `json:"subjects,omitempty"`          // retrieval subjects for memory.entries
-	LastEvidenceAt  string   `json:"last_evidence_at,omitempty"`  // YYYY-MM-DD or RFC 3339
-	LastViolationAt string   `json:"last_violation_at,omitempty"` // YYYY-MM-DD or RFC 3339
-	UserEdited      bool     `json:"user_edited,omitempty"`       // T0 user-edited wording lock
+	ID              string       `json:"id"`
+	Kind            string       `json:"kind"`                       // rule | guardrail | cognitive_pattern | principle
+	Scope           string       `json:"scope,omitempty"`            // "global" | "project:<name>" | "runtime:<name>"
+	Polarity        string       `json:"polarity,omitempty"`         // act | check | communicate | route
+	Text            string       `json:"text"`                       // full canonical rule wording
+	CompactText     string       `json:"compact_text,omitempty"`     // curated compact wording for resident compilation
+	Exception       string       `json:"exception,omitempty"`        // explicit exception clause, when any
+	Poles           []LedgerPole `json:"poles,omitempty"`            // raw two-pole branches when carried for unified exit formatting
+	Status          string       `json:"status"`                     // proposed | active | hard | demoted | retired
+	Origin          string       `json:"origin,omitempty"`           // extracted | seed_confirmed | user_authored | corroborated_clue
+	HardReason      string       `json:"hard_reason,omitempty"`      // user_confirmed | violation_promoted | seed_hard
+	GuardrailExempt bool         `json:"guardrail_exempt,omitempty"` // true only for pure interaction guardrails
+	EvidenceCount   int          `json:"evidence_count,omitempty"`   // total supporting evidence count
+	ViolationCount  int          `json:"violation_count,omitempty"`  // total recorded violations
+	RecentViol14d   int          `json:"recent_violations_14d,omitempty"`
+	CounterCount    int          `json:"counter_count,omitempty"`     // total recorded counter-examples
+	CoveredIDs      []string     `json:"covered_ids,omitempty"`       // L0 entry or seed IDs covered by this rule
+	Categories      []string     `json:"categories,omitempty"`        // sensitive categories, empty for general/guardrail-exempt
+	OriginSpace     string       `json:"origin_space,omitempty"`      // originating space slug, empty for main space
+	Subjects        []string     `json:"subjects,omitempty"`          // retrieval subjects for memory.entries
+	LastEvidenceAt  string       `json:"last_evidence_at,omitempty"`  // YYYY-MM-DD or RFC 3339
+	LastViolationAt string       `json:"last_violation_at,omitempty"` // YYYY-MM-DD or RFC 3339
+	UserEdited      bool         `json:"user_edited,omitempty"`       // T0 user-edited wording lock
+
+	// v0.6 standing qualification, Band 0 hot-slot, conflict, and ranking metadata (all omitempty).
+	StandingDisqualified bool    `json:"standing_disqualified,omitempty"` // legacy StatusActive failing the automatic standing promotion gate (stays recall/hot-slot only)
+	HotSlotEligible      bool    `json:"hot_slot_eligible,omitempty"`     // 7-day Band 0 high-start correction passing all safety & shadow gates
+	RankScore            float64 `json:"rank_score,omitempty"`            // tie-breaking rank score (never a promotion threshold)
+	PermissionPolarity   string  `json:"permission_polarity,omitempty"`   // grant_or_relax | restrict_or_verify | neutral
+	SupersedesRuleID     string  `json:"supersedes_rule_id,omitempty"`    // conflict-winner chain
+	DemotedByConflict    bool    `json:"demoted_by_conflict,omitempty"`   // loser in conflict resolution
+	MemoryClassV06       string  `json:"memory_class_v06,omitempty"`      // universal_contract | workflow_policy | env_procedure | ephemeral
 }
 
 // EffectiveText returns the curated compact wording when present, falling back to full Text.
@@ -426,7 +445,7 @@ func (r ResidentLedgerItem) EffectiveText() string {
 	return strings.TrimSpace(r.Text)
 }
 
-// Canonical 10-dimension user portrait keys and claim statuses (v0.5 §4.2).
+// Canonical 10-dimension user portrait keys and claim statuses.
 const (
 	PortraitDimGuardrails             = "guardrails"
 	PortraitDimIdentityStage          = "identity_stage"
@@ -482,41 +501,55 @@ type PortraitExportClaim struct {
 	EvidenceIDs     []string `json:"evidence_ids,omitempty"`     // backing L0 entry or seed IDs
 	Subjects        []string `json:"subjects,omitempty"`         // retrieval subjects for memory.entries
 	UpdatedAt       string   `json:"updated_at,omitempty"`       // YYYY-MM-DD or RFC 3339
+	// UserEdited is wire-invisible (json:"-") and marks claims directly edited
+	// or authored by the user so synthesis filtering preserves user-authored text.
+	UserEdited bool `json:"-"`
+}
+
+// PortraitBioSentence binds one BioOverview sentence to its supporting portrait
+// claim IDs for read-only synthesis filtering without altering exported JSON.
+type PortraitBioSentence struct {
+	Text     string
+	ClaimIDs []string
 }
 
 // PortraitExportView is a lightweight read-only snapshot of portrait.json consumed by memsrc
-// without importing internal/portrait (v0.5 §4.2, §4.5, §6.2, §7.2).
+// without importing internal/portrait.
 type PortraitExportView struct {
 	GeneratedAt string                `json:"generated_at,omitempty"`
 	DataThrough string                `json:"data_through,omitempty"`
 	BioOverview string                `json:"bio_overview,omitempty"`
 	Claims      []PortraitExportClaim `json:"claims,omitempty"`
+	// BioSentences carries sentence-to-claim bindings strictly in memory
+	// (json:"-") so off/shadow JSON serialization stays byte-identical.
+	BioSentences []PortraitBioSentence `json:"-"`
 }
 
 // PersonPortraitExport is a lightweight read-only view of one Focus person's dual-channel export
-// consumed by memsrc without importing internal/people (v0.5 §5.2, §6.3, §7.2):
+// consumed by memsrc without importing internal/people:
 // objective Facts/Commitments/Advice feed person:fact:<id> (general), while PortraitSummary, Inferred,
 // UserEvals, and attributed ReportedMentions feed person:portrait:<id> (relationships scene-gated).
 type PersonPortraitExport struct {
-	Person           string   `json:"person"` // "person:<id>"
-	Name             string   `json:"name"`
-	Aliases          []string `json:"aliases,omitempty"`
-	PortraitTier     string   `json:"portrait_tier,omitempty"` // focus | standard | normal | excluded
-	LocalOnly        bool     `json:"local_only,omitempty"`
-	Subjects         []string `json:"subjects,omitempty"`
-	PortraitSummary  string   `json:"portrait_summary,omitempty"`
-	Facts            []string `json:"facts,omitempty"`
-	Commitments      []string `json:"commitments,omitempty"`
-	Advice           string   `json:"advice,omitempty"`
-	Inferred         []string `json:"inferred,omitempty"`
-	UserEvals        []string `json:"user_evals,omitempty"`
-	ReportedMentions []string `json:"reported_mentions,omitempty"` // carries explicit speaker attribution
-	EvidenceIDs      []string `json:"evidence_ids,omitempty"`
-	OriginSpace      string   `json:"origin_space,omitempty"`
-	UpdatedAt        string   `json:"updated_at,omitempty"`
+	Person           string         `json:"person"` // "person:<id>"
+	Name             string         `json:"name"`
+	Aliases          []string       `json:"aliases,omitempty"`
+	DerivedAliases   []DerivedAlias `json:"derived_aliases,omitempty"` // read-only graph aliases for Subjects matching only
+	PortraitTier     string         `json:"portrait_tier,omitempty"`   // focus | standard | normal | excluded
+	LocalOnly        bool           `json:"local_only,omitempty"`
+	Subjects         []string       `json:"subjects,omitempty"`
+	PortraitSummary  string         `json:"portrait_summary,omitempty"`
+	Facts            []string       `json:"facts,omitempty"`
+	Commitments      []string       `json:"commitments,omitempty"`
+	Advice           string         `json:"advice,omitempty"`
+	Inferred         []string       `json:"inferred,omitempty"`
+	UserEvals        []string       `json:"user_evals,omitempty"`
+	ReportedMentions []string       `json:"reported_mentions,omitempty"` // carries explicit speaker attribution
+	EvidenceIDs      []string       `json:"evidence_ids,omitempty"`
+	OriginSpace      string         `json:"origin_space,omitempty"`
+	UpdatedAt        string         `json:"updated_at,omitempty"`
 }
 
-// ExitTrace disposition and exclusion reason constants (v0.5 §6.1).
+// ExitTrace disposition and exclusion reason constants.
 const (
 	ExitDispStanding          = "standing"
 	ExitDispCoveredByStanding = "covered_by_standing"
@@ -526,6 +559,8 @@ const (
 	ExitDispExcluded          = "excluded"
 
 	ExitReasonBudgetFull           = "budget_full"
+	ExitReasonLineOverBudget       = "line_over_budget"
+	ExitReasonEmptyBody            = "empty_body"
 	ExitReasonSensitiveSceneGated  = "sensitive_scene_gated"
 	ExitReasonOpsRunbookRecallOnly = "ops_runbook_recall_only"
 	ExitReasonDemotedByCounter     = "demoted_by_counter"
@@ -533,10 +568,16 @@ const (
 	ExitReasonPendingUserConfirm   = "pending_user_confirm"
 	ExitReasonUntrustedAgentOnly   = "untrusted_agent_only"
 	ExitReasonEphemeralExpired     = "ephemeral_expired"
+	ExitReasonApplicabilityNoSend  = "applicability_no_send"
+	ExitReasonApplicabilityExpired = "applicability_expired"
+	ExitReasonPlaceMismatch        = "place_mismatch"
+	ExitReasonPlaceCorrected       = "place_corrected"
+	ExitReasonActorMismatch        = "actor_mismatch"
+	ExitReasonActorCorrected       = "actor_corrected"
 )
 
 // ExitTraceItem records the deterministic exit-routing decision for an important entry, ledger rule,
-// portrait claim, or person portrait during resident compilation (v0.5 §6.1, §7.2).
+// portrait claim, or person portrait during resident compilation.
 type ExitTraceItem struct {
 	ID            string `json:"id"`
 	Kind          string `json:"kind"`                     // entry | ledger_rule | guardrail | portrait_claim | person_portrait

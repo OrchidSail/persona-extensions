@@ -65,14 +65,171 @@ func (a *app) openOverview(dir string) {
 	a.c.ProfileInput = overview.OverviewBackedProvider{Snapshot: h.Snapshot}
 }
 
-// onPublish reloads the v0.5 ledger sidecar, runs L3 overview & light portrait refresh,
-// and asynchronously warms the memory.entries sorted pool.
+// onPublish invalidates snapshot-keyed memory caches synchronously in O(1) time (safe while the caller holds
+// c.St.Lock()) and enqueues the heavy ledger/overview/portrait/pool refresh into a lock-free, debounced,
+// singleflight background worker keeping only the latest published snapshot.
 func (a *app) onPublish(st *store.State) {
+	if active, _ := a.wireApplicabilityFlags(); active {
+		a.syncWirePlaceIndexProjectsSync(st)
+	}
 	a.invalidateMemoryCaches()
+	if a == nil || st == nil {
+		return
+	}
+	a.cancelIdleReclaim()
+	a.pubMu.Lock()
+	if a.pubClosed {
+		a.pubMu.Unlock()
+		return
+	}
+	a.pubLatest = st
+	a.pubDirty = true
+	a.pubGenQueued++
+	if !a.pubRunning && a.pubTimer == nil {
+		delay := a.pubDebounce
+		if delay == 0 {
+			delay = publishRefreshDebounceDefault
+		}
+		if delay > 0 {
+			a.pubTimer = time.AfterFunc(delay, a.kickPublishWorker)
+		} else {
+			a.pubRunning = true
+			a.pubWG.Add(1)
+			a.pubMu.Unlock()
+			go a.runPublishWorker()
+			return
+		}
+	}
+	a.pubMu.Unlock()
+}
+
+func (a *app) notifyPubWaitersLocked() {
+	if a.pubDoneCh != nil {
+		close(a.pubDoneCh)
+		a.pubDoneCh = nil
+	}
+}
+
+func (a *app) kickPublishWorker() {
+	a.pubMu.Lock()
+	a.pubTimer = nil
+	if a.pubClosed || a.pubRunning || !a.pubDirty {
+		a.notifyPubWaitersLocked()
+		a.pubMu.Unlock()
+		return
+	}
+	a.pubRunning = true
+	a.pubWG.Add(1)
+	a.pubMu.Unlock()
+	go a.runPublishWorker()
+}
+
+func (a *app) runPublishWorker() {
+	defer a.pubWG.Done()
+	for {
+		a.pubMu.Lock()
+		if a.pubClosed || !a.pubDirty {
+			a.pubRunning = false
+			a.notifyPubWaitersLocked()
+			a.pubMu.Unlock()
+			return
+		}
+		st := a.pubLatest
+		gen := a.pubGenQueued
+		hook := a.onPublishRefreshHook
+		a.pubLatest = nil
+		a.pubDirty = false
+		a.pubMu.Unlock()
+
+		a.runPublishRefresh(st)
+		if hook != nil {
+			hook(st)
+		}
+
+		a.pubMu.Lock()
+		if gen > a.pubGenDone {
+			a.pubGenDone = gen
+		}
+		if a.pubClosed || !a.pubDirty {
+			closed := a.pubClosed
+			a.pubMu.Unlock()
+			if !closed {
+				a.reclaimOrScheduleIdle("publish_refresh")
+			}
+			a.pubMu.Lock()
+			if a.pubClosed || !a.pubDirty {
+				a.pubRunning = false
+				a.notifyPubWaitersLocked()
+				a.pubMu.Unlock()
+				return
+			}
+			a.pubMu.Unlock()
+			continue
+		}
+		a.notifyPubWaitersLocked()
+		a.pubMu.Unlock()
+	}
+}
+
+func (a *app) runPublishRefresh(st *store.State) {
+	if a.isClosed() || st == nil {
+		return
+	}
 	a.reloadLedger()
+	if a.isClosed() {
+		return
+	}
 	a.overviewRefresh(st)
+	if a.isClosed() {
+		return
+	}
 	a.portraitRefreshLight(st)
-	a.warmMemoryPoolAsync()
+	if a.isClosed() {
+		return
+	}
+	a.syncWirePlaceIndexForState(st)
+	if a.isClosed() {
+		return
+	}
+	a.warmMemoryPoolForSnapshot(st)
+}
+
+// DrainPublish flushes any debounced or in-flight async onPublish refresh and waits for it to finish.
+// Never call while holding c.St.Lock().
+func (a *app) DrainPublish() {
+	if a == nil {
+		return
+	}
+	for {
+		a.pubMu.Lock()
+		if a.pubClosed {
+			a.pubMu.Unlock()
+			break
+		}
+		if a.pubTimer != nil {
+			a.pubTimer.Stop()
+			a.pubTimer = nil
+		}
+		if a.pubDirty && !a.pubRunning {
+			a.pubRunning = true
+			a.pubWG.Add(1)
+			a.pubMu.Unlock()
+			go a.runPublishWorker()
+			continue
+		}
+		if !a.pubRunning && !a.pubDirty {
+			a.pubMu.Unlock()
+			break
+		}
+		ch := a.pubDoneCh
+		if ch == nil {
+			ch = make(chan struct{})
+			a.pubDoneCh = ch
+		}
+		a.pubMu.Unlock()
+		<-ch
+	}
+	a.warmWG.Wait()
 }
 
 // overviewRefresh is L3 on a published snapshot.
@@ -80,27 +237,42 @@ func (a *app) overviewRefresh(st *store.State) {
 	if a.readOnly || a.ov == nil || st == nil {
 		return
 	}
-	err := a.ov.Update(func(s *overview.State) (bool, error) { return overview.Refresh(st, s, time.Now()), nil })
+	stateDir := ""
+	if a.c != nil && a.c.St != nil {
+		stateDir = a.c.St.Dir
+	}
+	changed := false
+	err := a.ov.Update(func(s *overview.State) (bool, error) {
+		changed = overview.RefreshWithOptions(st, s, time.Now(), overview.RefreshOptions{
+			ApplicabilityMerge: a.applicabilityMergeMode(),
+			ClaimsRead:         a.claimsReadMode(),
+			StateDir:           stateDir,
+			Logf:               a.logf,
+		})
+		return changed, nil
+	})
 	if err != nil {
 		log.Printf("enkeep-memory: overview refresh: %v", err)
+		return
+	}
+	if changed {
+		a.invalidateMemoryCaches()
 	}
 }
 
 func (a *app) overviewRunner() *overview.Runner {
-	lang := a.c.Cfg.Language
+	cfg := a.cfg()
+	lang := cfg.Language
 	if lang == "" {
 		lang = a.c.Lang
 	}
-	return &overview.Runner{M: a.c.Model, Long: claudeOr(a.c.Cfg.ModelLong, overviewLong), Short: claudeOr(a.c.Cfg.ModelShort, overviewShort),
-		Lang: lang, Now: a.c.Now, Logf: a.logf}
-}
-
-// overviewExtras are the used patterns for memory.entries.
-func (a *app) overviewExtras() []memsrc.Extra {
-	if a.ov == nil {
-		return nil
+	stateDir := ""
+	if a.c != nil && a.c.St != nil {
+		stateDir = a.c.St.Dir
 	}
-	return overview.Exits(a.ov.Snapshot())
+	return &overview.Runner{M: a.c.Model, Long: claudeOr(cfg.ModelLong, overviewLong), Short: claudeOr(cfg.ModelShort, overviewShort),
+		Lang: lang, Now: a.c.Now, Logf: a.logf,
+		ApplicabilityMerge: a.applicabilityMergeMode(), ClaimsRead: a.claimsReadMode(), StateDir: stateDir}
 }
 
 // snapshotState is the last published state, read-only; an error before the first.
@@ -189,6 +361,7 @@ func (a *app) commit(ctx context.Context, n *overview.State) error {
 		return err
 	}
 	if st, err := a.snapshotState(); err == nil {
+		a.syncOverviewSingleSource(st) // v0.7 single mode: new patterns reach the standing set through the ledger
 		a.overviewRefresh(st)
 		a.overviewProfile(ctx, st)
 		a.overviewPortrait(ctx, st)
@@ -202,13 +375,14 @@ func (a *app) overviewPortrait(ctx context.Context, st *store.State) {
 		return
 	}
 	pt, err := portrait.Refresh(ctx, st, a.c.St.Dir, portrait.RefreshOptions{
-		Model:       a.c.Model,
-		Tier:        model.Medium,
-		Lang:        a.prefLang(),
-		DataThrough: latestActiveDay(st),
-		LedgerItems: a.ledgerResidentItems(),
-		Now:         a.c.Now,
-		Logf:        a.logf,
+		Model:              a.c.Model,
+		Tier:               model.Medium,
+		Lang:               a.prefLang(),
+		DataThrough:        latestActiveDay(st),
+		LedgerItems:        a.ledgerResidentItems(st),
+		Now:                a.c.Now,
+		Logf:               a.logf,
+		ApplicabilityMerge: a.applicabilityMergeMode(),
 	})
 	if err != nil {
 		a.logf("enkeep-memory: overview: portrait refresh: %v", err)
@@ -227,7 +401,7 @@ func (a *app) overviewProfile(ctx context.Context, st *store.State) {
 	if prev, err := profile.Load(a.c.St.Dir); err != nil || prev == nil {
 		return
 	}
-	lang := a.c.Cfg.Language
+	lang := a.cfg().Language
 	if lang == "" {
 		lang = a.c.Lang
 	}
@@ -290,7 +464,7 @@ func (a *app) overviewMonth(ctx context.Context, r *overview.Runner, st *store.S
 	if cerr := a.commit(ctx, n); cerr != nil {
 		return cerr
 	}
-	lang := a.c.Cfg.Language
+	lang := a.cfg().Language
 	if lang == "" {
 		lang = a.c.Lang
 	}
@@ -327,6 +501,13 @@ func (a *app) overviewBacktest(ctx context.Context, r *overview.Runner, st *stor
 	}
 	scratch := (&overview.State{}).Clone()
 	prev := curate.ISOWeek(addDay(days[0], -1))
+	// A backtest builds into a scratch state and must leave no evidence,
+	// suggestion or shadow lines beside the real one: run it without a state
+	// directory. Under applicability_merge on, new patterns start as candidates,
+	// so the backtest scores only what the stricter gate would let in.
+	bt := *r
+	bt.StateDir = ""
+	r = &bt
 	run, err := r.Weekly(ctx, st, scratch, prev, days[0])
 	if err != nil {
 		return err
@@ -426,7 +607,11 @@ func (a *app) overviewStatusRange(from, to, query string) string {
 		fmt.Fprintf(&b, " (%s)", led.Err)
 	}
 	b.WriteString(".")
-	ex := overview.Exits(s)
+	var snapSt *store.State
+	if a.c != nil && a.c.Live != nil {
+		snapSt, _ = a.snapshotState()
+	}
+	ex := overview.ExitsWithState(overview.ExitStateFor(snapSt, false), s)
 	standing := 0
 	for _, x := range ex {
 		if x.Entry.Standing {
@@ -503,8 +688,9 @@ func (a *app) writeV05OverviewStatus(b *strings.Builder) {
 		focusLimit := people.DefaultFocusLimit
 		autoPerson := false
 		if a.c != nil {
-			focusLimit = a.c.Cfg.FocusLimit()
-			autoPerson = slices.Contains(a.c.Cfg.AutoApplyKinds, "person_card")
+			cfg := a.cfg()
+			focusLimit = cfg.FocusLimit()
+			autoPerson = slices.Contains(cfg.AutoApplyKinds, "person_card")
 		}
 		focus := people.FocusRoster(st.Contacts, focusLimit, today)
 		written, pending := 0, 0
@@ -523,8 +709,8 @@ func (a *app) writeV05OverviewStatus(b *strings.Builder) {
 			len(focus), focusLimit, written, pending, autoPerson)
 
 		room := memsrc.ResidentBytes
-		if a.c != nil && a.c.Cfg.ResidentBytes > 0 {
-			room = memsrc.ClampResidentBytes(a.c.Cfg.ResidentBytes)
+		if rb := a.cfg().ResidentBytes; rb > 0 {
+			room = memsrc.ClampResidentBytes(rb)
 		}
 		cands, traces := a.exitTraces(st)
 		topExcl := memsrc.TopExcludedTraces(traces, 20)

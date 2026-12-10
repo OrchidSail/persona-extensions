@@ -4,7 +4,6 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -29,7 +29,7 @@ var counterPrompt string
 //go:embed counter.schema.json
 var counterSchema []byte
 
-// Bounds of the weekly pass (unified design §1.3, §5.2): principle facets are clustered into compact 3–15 item groups
+// Weekly synthesis bounds: principle facets are clustered into compact 3–15 item groups
 // packed into at most synthBatches calls of synthBatchItems items each (avoiding 90-item grab-bags); interaction and
 // tools rules go through SyncContracts; every passing pattern is checked by counterSearch.
 const (
@@ -60,6 +60,24 @@ type Runner struct {
 	Lang  string
 	Now   func() time.Time
 	Logf  func(format string, args ...any)
+	// ApplicabilityMerge is the configured applicability_merge switch (off,
+	// shadow, on); the environment overrides it. ClaimsRead is the configured
+	// claims_read switch (off, shadow, on; ENKEEP_CLAIMS_READ overrides it).
+	// StateDir is where the periodic sidecars and the shadow snapshots go;
+	// empty writes none.
+	ApplicabilityMerge string
+	ClaimsRead         string
+	StateDir           string
+
+	// Pass-scoped cache populated lazily on first claims lookup within a
+	// weekly/monthly pass so applicability-corrections.jsonl is read and
+	// indexed at most once per pass.
+	passClaimsSt   *store.State
+	passClaimsDir  string
+	passClaimsRaw  string
+	passClaimsMode string
+	passClaimsSrc  *exitline.ClaimsSource
+	passClaimsOK   bool
 }
 
 func (r *Runner) now() time.Time {
@@ -98,7 +116,14 @@ func (r *Runner) call(ctx context.Context, run *Run, step string, tier model.Tie
 		return err
 	}
 	if err := json.Unmarshal([]byte(jsonOf(resp.Text)), out); err != nil {
-		return fmt.Errorf("%s: answer not readable: %w", step, err)
+		var models []string
+		if resp.Model != "" {
+			models = []string{resp.Model}
+		}
+		return &model.UnreadableOutputError{
+			Message: fmt.Sprintf("%s: answer not readable: %v", step, err),
+			Models:  models,
+		}
 	}
 	return nil
 }
@@ -357,6 +382,7 @@ func (r *Runner) Weekly(ctx context.Context, st *store.State, s *State, week, cu
 	from := addDays(end, -window)
 	run := &Run{Period: week, At: stamp(r.now()), Cutoff: cutoff, Counts: map[string]int{"window_days": window}}
 	now := stamp(r.now())
+	r, startUsed := r.beginPeriodic(s, run, cutoff)
 	var touched []string
 	// 0. A1 Core Profile & Anti-Misread Boundaries (T0 + confirmed seeds + guardrails + multi-week T1 Persona).
 	pcIDs, err := r.SyncProfileCore(ctx, st, s, run, cutoff, now)
@@ -382,6 +408,9 @@ func (r *Runner) Weekly(ctx context.Context, st *store.State, s *State, week, cu
 				cands = candidates(st, f, sh.from, cutoff, nil)
 			} else {
 				cands = candidatesInShard(st, f, sh.from, sh.until, cutoff, includeOldOwned, nil)
+			}
+			if r.applicabilityMergeMode() == ApplicabilityMergeOn {
+				cands = groupCandidates(st, cands, cutoff)
 			}
 			run.Counts["items_"+string(f)] += len(cands)
 			if len(cands) < 3 {
@@ -410,6 +439,7 @@ func (r *Runner) Weekly(ctx context.Context, st *store.State, s *State, week, cu
 		return run, err
 	}
 	touched = union(touched, recIDs...)
+	r.endPeriodic(st, s, run, startUsed, "overview_weekly", cutoff, now)
 	for _, id := range touched {
 		p := s.Patterns[id]
 		if p == nil {
@@ -427,6 +457,9 @@ func (r *Runner) Weekly(ctx context.Context, st *store.State, s *State, week, cu
 // synthesize asks for the principles behind one facet's candidates, grouped into compact cognitive clusters and
 // grounded in user quotes, and writes them into s: a proposal extending an existing principle adds its members there.
 func (r *Runner) synthesize(ctx context.Context, st *store.State, s *State, run *Run, f entry.Facet, cands []candidate, cutoff, now string) ([]string, error) {
+	if r.applicabilityMergeMode() == ApplicabilityMergeOn {
+		return r.synthesizeScoped(ctx, st, s, run, f, cands, cutoff, now)
+	}
 	var touched []string
 	batches := clusterCandidates(cands)
 	for _, batch := range batches {
@@ -471,9 +504,14 @@ func (r *Runner) synthesize(ctx context.Context, st *store.State, s *State, run 
 		}
 		var out synthOutput
 		err := r.call(ctx, run, "synth", model.Medium, synthPrompt, synthSchema, in, synthMaxTokens, &out)
-		if errors.Is(err, model.ErrRefused) {
-			run.Counts["synth_refused"]++
-			run.Notes = append(run.Notes, fmt.Sprintf("%s: the model declined a batch", f))
+		if cause, ok := model.SplitCauseOf(err); ok {
+			if cause == model.SplitCauseRefused {
+				run.Counts["synth_refused"]++
+				run.Notes = append(run.Notes, fmt.Sprintf("%s: the model declined a batch", f))
+			} else {
+				run.Counts["synth_unreadable"]++
+				run.Notes = append(run.Notes, fmt.Sprintf("%s: the model reply was unreadable", f))
+			}
 			continue
 		}
 		if err != nil {
@@ -540,6 +578,9 @@ func (r *Runner) synthesize(ctx context.Context, st *store.State, s *State, run 
 				run.Counts["principle_diverted_ops"]++
 			}
 			recount(st, p, cutoff)
+			if run.shadow != nil && p.Created != now {
+				run.shadow.avoided("extend_principle", p.ID)
+			}
 			touched = union(touched, p.ID)
 		}
 	}
@@ -669,8 +710,8 @@ func itemQuotes(st *store.State, e *entry.Entry, cutoff string, n int) []string 
 			continue
 		}
 		for _, line := range x.Evidence {
-			if line.Ref+"@"+line.Day == ev.key && isUserQuote(line) {
-				out = append(out, clip(line.Quote, 100))
+			if line.Ref+"@"+line.Day == ev.key && isUserQuote(st, line) {
+				out = append(out, clip(st.QuoteOf(line), 100))
 				seenUnit[ev.key] = true
 				seenText[ev.quoteKey] = true
 				break
@@ -807,8 +848,12 @@ func (r *Runner) counterBatch(ctx context.Context, st *store.State, run *Run, ps
 	var out counterOutput
 	if len(in.Patterns) > 0 && slices.ContainsFunc(in.Patterns, func(p counterPattern) bool { return len(p.Candidates) > 0 }) {
 		err := r.call(ctx, run, "counter", model.Small, counterPrompt, counterSchema, in, counterMaxTok, &out)
-		if errors.Is(err, model.ErrRefused) {
-			run.Counts["counter_refused"]++
+		if cause, ok := model.SplitCauseOf(err); ok {
+			if cause == model.SplitCauseRefused {
+				run.Counts["counter_refused"]++
+			} else {
+				run.Counts["counter_unreadable"]++
+			}
 			out = counterOutput{}
 		} else if err != nil {
 			return err
@@ -817,6 +862,17 @@ func (r *Runner) counterBatch(ctx context.Context, st *store.State, run *Run, ps
 	verdicts := map[string]counterVerdict{}
 	for _, v := range out.Verdicts {
 		verdicts[v.ID] = v
+	}
+	if r.applicabilityMergeMode() == ApplicabilityMergeOn {
+		r.settleScoped(st, run, byID, local, verdicts, end, cutoff, now)
+		return nil
+	}
+	var before map[string]Pattern
+	if run.shadow != nil {
+		before = map[string]Pattern{}
+		for pid, p := range byID {
+			before[pid] = *p
+		}
 	}
 	for pid, p := range byID {
 		v, answered := verdicts[pid]
@@ -831,6 +887,9 @@ func (r *Runner) counterBatch(ctx context.Context, st *store.State, run *Run, ps
 			p.Poles = ends // both ends, each with when it holds (0.2.0-beta.52)
 		}
 		p.UpdatedAt = now
+	}
+	if run.shadow != nil {
+		shadowCounterSettle(run.shadow, byID, before, verdicts)
 	}
 	return nil
 }
@@ -984,7 +1043,7 @@ func earliestHistoryDay(st *store.State, end, cutoff string) string {
 	return best
 }
 
-// isConfirmedSeed reports whether e is a user-confirmed seed that is already Stable (v0.5 §3.1).
+// isConfirmedSeed reports whether e is a user-confirmed seed that is already Stable.
 func isConfirmedSeed(e *entry.Entry) bool {
 	if e == nil || e.Origin != entry.Seed || e.Status != entry.Stable {
 		return false
@@ -1005,7 +1064,7 @@ func hasConfirmedSeedEvidence(st *store.State, ids []string) bool {
 }
 
 // patternIsGuardrailExempt reports whether p is a pure anti-misread guardrail exempt from sensitive-category
-// eviction and ops_runbook diversion (v0.5 §2.5 / §3.1).
+// eviction and ops_runbook diversion.
 func patternIsGuardrailExempt(st *store.State, p *Pattern) bool {
 	if p == nil {
 		return false

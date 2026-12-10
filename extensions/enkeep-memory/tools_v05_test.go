@@ -36,7 +36,7 @@ func TestSeedTwoTierToolsV05(t *testing.T) {
 			{
 				"id":          "r1",
 				"kind":        "rule",
-				"text":        "严禁未经确认直接合并主干分支",
+				"text":        "严禁未经园长同意直接砍伐园中老树",
 				"hard":        true,
 				"trust_level": entry.SeedTrustUserConfirmed,
 				"confirmed":   "2026-11-08",
@@ -45,14 +45,14 @@ func TestSeedTwoTierToolsV05(t *testing.T) {
 			{
 				"id":           "h1",
 				"kind":         "fact",
-				"text":         "历史假设：偏好用思维导图梳理产品架构",
+				"text":         "历史假设：偏好用竹竿给豌豆苗搭架子",
 				"trust_level":  entry.SeedTrustHypothesis,
 				"portrait_dim": entry.PortraitDimThinkingDecision,
 			},
 			{
 				"id":            "p1",
 				"kind":          "person_note",
-				"text":          "讨论发布方案时习惯先看回滚预案",
+				"text":          "做青梅果酱时习惯先尝一口梅子的酸度",
 				"trust_level":   entry.SeedTrustUserConfirmed,
 				"confirmed":     "2026-11-08",
 				"target_person": "user-a",
@@ -220,8 +220,10 @@ func TestKBChangedRecordingsDirtyImmediateAndDeferred(t *testing.T) {
 
 func TestMemorySourceV05WiringAndOverviewStatusExitTrace(t *testing.T) {
 	a, _, _ := v05UIApp(t)
-	a.c.Cfg.ResidentBytes = 4096
-	a.c.Cfg.PeoplePortraitDualChannel = true
+	a.c.UpdateConfig(func(cf *curate.Config) {
+		cf.ResidentBytes = 4096
+		cf.PeoplePortraitDualChannel = true
+	})
 
 	// 1. Dual-channel ON: memory.entries includes ledger [硬] rule, portrait guardrail/sensitive, AND both person:fact & person:portrait!
 	res, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 200, ResidentBytes: 4096})
@@ -246,7 +248,9 @@ func TestMemorySourceV05WiringAndOverviewStatusExitTrace(t *testing.T) {
 	}
 
 	// 2. Dual-channel OFF opt-out: Channel 1 person:fact remains, Channel 2 person:portrait is suppressed.
-	a.c.Cfg.PeoplePortraitDualChannel = false
+	a.c.UpdateConfig(func(cf *curate.Config) {
+		cf.PeoplePortraitDualChannel = false
+	})
 	resOff, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 200, ResidentBytes: 4096})
 	if err != nil {
 		t.Fatal(err)

@@ -36,10 +36,11 @@ const (
 	KindRule             RuleKind = entry.LedgerKindRule             // "rule": collaboration rule constraining AI behavior
 	KindGuardrail        RuleKind = entry.LedgerKindGuardrail        // "guardrail": anti-misread interaction boundary
 	KindCognitivePattern RuleKind = entry.LedgerKindCognitivePattern // "cognitive_pattern": communication/cognition pattern affecting AI interpretation
+	KindPrinciple        RuleKind = entry.LedgerKindPrinciple        // "principle": cross-event cognitive principle ([原], v0.7 single source)
 )
 
 // RuleKinds lists all valid RuleKind values in canonical display order.
-var RuleKinds = []RuleKind{KindGuardrail, KindRule, KindCognitivePattern}
+var RuleKinds = []RuleKind{KindGuardrail, KindRule, KindCognitivePattern, KindPrinciple}
 
 // Valid reports whether k is a known RuleKind.
 func (k RuleKind) Valid() bool {
@@ -91,6 +92,9 @@ const (
 	OriginSeedHypothesis   = "seed_hypothesis"
 	OriginUserAuthored     = "user_authored"
 	OriginCorroboratedClue = "corroborated_clue"
+	// OriginOverviewSynth marks a rule the periodic overview synthesized and handed to the ledger (v0.7 single
+	// source): the overview no longer feeds the standing set itself.
+	OriginOverviewSynth = "overview_synth"
 )
 
 // Hard promotion reason constants.
@@ -99,6 +103,38 @@ const (
 	HardViolationPromoted = "violation_promoted"
 	HardSeedHard          = "seed_hard"
 )
+
+// PermissionPolarity constants classify whether a rule grants/relaxes or restricts/verifies permissions.
+// Rules with PermissionGrantOrRelax (or unknown/empty polarity) must never auto-promote to standing or Band 0 hot slot.
+const (
+	PermissionGrantOrRelax     = entry.PermissionGrantOrRelax
+	PermissionRestrictOrVerify = entry.PermissionRestrictOrVerify
+	PermissionNeutral          = entry.PermissionNeutral
+)
+
+// NormalizePermissionPolarity returns a canonical PermissionPolarity value, or "" if unknown.
+func NormalizePermissionPolarity(s string) string {
+	return entry.NormalizePermissionPolarity(s)
+}
+
+// PromotionBasis method constants record how a rule attained standing eligibility.
+const (
+	PromotionMethod1107Strict  = "1107_strict"
+	PromotionMethod2w2sRelaxed = "2w2s_relaxed"
+	PromotionMethodUser        = "user"
+	PromotionMethodSeed        = "seed"
+	// PromotionMethodOverviewSynth records a rule migrated from an overview pattern that passed standing eligibility on its own
+	// same-source leaf evidence (v0.7): not a new auto-promotion, so the shadow auto-promotion hold does not apply.
+	PromotionMethodOverviewSynth = "overview_synth"
+)
+
+// PromotionBasis records auditable provenance for how a rule was promoted to standing without adding a new status enum.
+type PromotionBasis struct {
+	ISOWeeks   int      `json:"iso_weeks,omitempty"`
+	SceneTypes []string `json:"scene_types,omitempty"`
+	QuoteIDs   []string `json:"quote_ids,omitempty"` // non-S6 user quote L0 IDs or qr refs (capped at 5)
+	Method     string   `json:"method,omitempty"`    // "1107_strict" | "2w2s_relaxed" | "user" | "seed"
+}
 
 // Polarity constants for collaboration rules.
 const (
@@ -208,6 +244,19 @@ type LedgerRule struct {
 	OriginSpace string   `json:"origin_space,omitempty"`
 	Subjects    []string `json:"subjects,omitempty"`
 	Provenance  string   `json:"provenance,omitempty"`
+
+	// v0.6 forward-compatible hydration and governance metadata (all omitempty; never mutates 0.5.4 DistinctDays).
+	HydratedDays       []string        `json:"hydrated_days,omitempty"`
+	HydratedWeeks      []string        `json:"hydrated_weeks,omitempty"`
+	HydratedSceneTypes []string        `json:"hydrated_scene_types,omitempty"`
+	PromotionBasis     *PromotionBasis `json:"promotion_basis,omitempty"`
+	PermissionPolarity string          `json:"permission_polarity,omitempty"` // grant_or_relax | restrict_or_verify | neutral
+	SupersedesRuleID   string          `json:"supersedes_rule_id,omitempty"`  // conflict-winner superseding chain
+	ReviewBy           string          `json:"review_by,omitempty"`           // YYYY-MM-DD decay/review check date
+
+	// v0.7 (omitempty; ignored by 0.6 readers): up to MaxBoundClasses depth-1 classes the rule rests on in place of an
+	// abstract umbrella entry, each checked against the rule's wording on its own (BindClasses).
+	BoundClasses []string `json:"bound_classes,omitempty"`
 }
 
 // EffectiveText returns CompactText when present, otherwise Text.
@@ -250,11 +299,13 @@ type RuleProposal struct {
 
 // State is the persisted ledger-state.json document.
 type State struct {
-	Version   int                    `json:"version"`
-	Rules     map[string]*LedgerRule `json:"rules"`
-	MappedSig string                 `json:"mapped_sig,omitempty"`
-	MappedAt  string                 `json:"mapped_at,omitempty"`
-	UpdatedAt string                 `json:"updated_at,omitempty"`
+	Version          int                      `json:"version"`
+	Rules            map[string]*LedgerRule   `json:"rules"`
+	MappedSig        string                   `json:"mapped_sig,omitempty"`
+	MappedAt         string                   `json:"mapped_at,omitempty"`
+	MappedRefused    int                      `json:"mapped_refused,omitempty"`
+	UpdatedAt        string                   `json:"updated_at,omitempty"`
+	RejectedLineages []entry.LineageTombstone `json:"rejected_lineages,omitempty"`
 }
 
 // NewState initializes an empty ledger State.
@@ -291,7 +342,8 @@ func (s *State) Clone() *State {
 	return out
 }
 
-// RuleID deterministically derives a stable rule ID (lr-/lg-/lp- + 10 hex chars).
+// RuleID deterministically derives a stable rule ID (lr-/lg-/lp- + 10 hex chars). Principles keep the lr- prefix so
+// every ledger-ID check (mark wrong, lineage, portrait refs) recognizes them; the kind is part of the hash key.
 func RuleID(kind RuleKind, scope, text string) string {
 	prefix := "lr-"
 	switch kind {
@@ -398,7 +450,7 @@ func sortRules(rules []*LedgerRule) {
 	})
 }
 
-// Digest bounds for daily/fast extraction context injection (v0.5 §2.3).
+// Digest bounds for daily/fast extraction context injection.
 const (
 	DefaultDigestMaxRules = 80
 	DefaultDigestMaxBytes = 3500
@@ -456,7 +508,7 @@ func (s *State) Digest(maxRules int) string {
 	return b.String()
 }
 
-// Hash returns a deterministic FNV-128a hash over the ledger's sorted rules for cache invalidation (v0.5 §6.3).
+// Hash returns a deterministic FNV-128a hash over the ledger's sorted rules for cache invalidation.
 func (s *State) Hash() [16]byte {
 	var out [16]byte
 	if s == nil || len(s.Rules) == 0 {
@@ -465,9 +517,14 @@ func (s *State) Hash() [16]byte {
 	h := fnv.New128a()
 	rules := s.Sorted(nil)
 	for _, r := range rules {
-		fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%t|%d|%d|%d|%s\n",
+		fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%t|%d|%d|%d|%s|%d|%d|%d|%s|%s\n",
 			r.ID, r.Kind, r.Status, r.Scope, r.Text, r.CompactText,
-			r.GuardrailExempt, r.EvidenceCount, r.ViolationCount, r.RecentViol14d, r.MergedInto)
+			r.GuardrailExempt, r.EvidenceCount, r.ViolationCount, r.RecentViol14d, r.MergedInto,
+			len(r.HydratedDays), len(r.HydratedWeeks), len(r.HydratedSceneTypes),
+			r.PermissionPolarity, r.SupersedesRuleID)
+	}
+	for _, ts := range s.RejectedLineages {
+		fmt.Fprintf(h, "ts:%s|%s|%s\n", ts.LedgerRef, strings.Join(ts.EvidenceIDs, ","), ts.TextFingerprint)
 	}
 	copy(out[:], h.Sum(nil))
 	return out
@@ -502,6 +559,31 @@ func addUnique(list []string, vals ...string) []string {
 
 func addSortedUnique(list []string, vals ...string) []string {
 	out := addUnique(list, vals...)
+	sort.Strings(out)
+	return out
+}
+
+// mergeSortedUnique unions extra keys into base with O(n log n) deduplication and a single sort pass.
+func mergeSortedUnique(base []string, extra map[string]bool) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, v := range base {
+		v = strings.TrimSpace(v)
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	for v := range extra {
+		v = strings.TrimSpace(v)
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
 	sort.Strings(out)
 	return out
 }

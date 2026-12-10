@@ -40,16 +40,20 @@ type personMerger interface {
 // v4Action handles the v4 pages' actions; handled false leaves the action to the older pages. Call it without the
 // store's lock; it takes it for changes.
 func (a *app) v4Action(ctx context.Context, s *page, act string, values map[string]string, t tr) (toast string, handled bool, err error) {
+	if isRulebookAction(act) {
+		return a.rulebookAction(ctx, s, act, values, t)
+	}
 	c := a.c
 	switch {
 	case act == "facet":
-		s.Facet, s.Sub, s.Open = values["facet"], "", ""
+		s.Facet, s.Sub, s.Open, s.FB = values["facet"], "", "", ""
 		return "", true, nil
 	case act == "check":
-		s.Check, s.Sub, s.Open = values["check"], "", ""
+		s.Check, s.Sub, s.Open, s.FB = values["check"], "", "", ""
 		return "", true, nil
 	case act == "people:search":
 		s.Query = strings.TrimSpace(values["q"])
+		s.FB = ""
 		return "", true, nil
 	}
 	write := func(f func(st *store.State) (bool, error)) error {
@@ -89,7 +93,7 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		toast, s.Open = t.s("跳过了；以后在「起步」里还能回答", "Skipped; you can still answer under Start"), ""
 	case act == "profile:refresh":
 		c.St.Lock()
-		lang := c.Cfg.Language
+		lang := c.Config().Language
 		if lang == "" {
 			lang = c.Lang
 		}
@@ -102,11 +106,13 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		c.St.Lock()
 		var pt *portrait.Portrait
 		pt, err = portrait.Refresh(ctx, c.St.S, c.St.Dir, portrait.RefreshOptions{
-			Lang:        a.prefLang(),
-			DataThrough: latestActiveDay(c.St.S),
-			LedgerItems: a.ledgerResidentItems(),
-			SkipModel:   true,
-			Force:       true,
+			Lang:               a.prefLang(),
+			DataThrough:        latestActiveDay(c.St.S),
+			LedgerItems:        a.ledgerResidentItems(c.St.S),
+			RejectedLineages:   a.sharedRejectedLineages(),
+			SkipModel:          true,
+			Force:              true,
+			ApplicabilityMerge: a.applicabilityMergeMode(),
 		})
 		c.St.Unlock()
 		if err == nil {
@@ -129,24 +135,72 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		}
 	case strings.HasPrefix(act, "portrait:confirm:"):
 		id := strings.TrimPrefix(act, "portrait:confirm:")
+		var restoredRef string
+		var restoredEvIDs []string
+		var wasRejected bool
 		err = a.mutatePortrait(func(st *store.State, pt *portrait.Portrait, now string) (bool, error) {
+			if cl, ok := pt.FindClaim(id); ok && cl.Status == entry.PortraitStatusRejected {
+				wasRejected = true
+				restoredRef = portrait.ClaimLedgerRef(cl)
+				restoredEvIDs = portrait.ClaimBaseEvidenceIDs(cl)
+			}
 			if !pt.ConfirmClaim(id, now) {
 				return false, fmt.Errorf("%s", t.s("找不到这条画像线索", "portrait claim not found"))
 			}
 			return true, nil
 		})
 		if err == nil {
+			if wasRejected {
+				if h := a.ensureLedger(); h != nil {
+					_ = h.Update(func(ls *ledger.State) (bool, error) {
+						return ls.RemoveLineageTombstone(restoredRef, restoredEvIDs) > 0, nil
+					})
+				}
+				a.invalidateMemoryCaches()
+			}
 			toast = t.s("已确认并生效", "Confirmed")
 		}
 	case strings.HasPrefix(act, "portrait:reject:"):
 		id := strings.TrimPrefix(act, "portrait:reject:")
+		var rejRef, rejText string
+		var rejEvIDs []string
 		err = a.mutatePortrait(func(st *store.State, pt *portrait.Portrait, now string) (bool, error) {
+			if cl, ok := pt.FindClaim(id); ok {
+				rejRef = portrait.ClaimLedgerRef(cl)
+				rejEvIDs = portrait.ClaimBaseEvidenceIDs(cl)
+				rejText = cl.Shown()
+				if rejRef == "" && st != nil {
+					for _, eid := range rejEvIDs {
+						if e := st.Entries[eid]; e != nil && strings.TrimSpace(e.LedgerRef) != "" {
+							rejRef = strings.TrimSpace(e.LedgerRef)
+							break
+						}
+					}
+				}
+			}
 			if !pt.RejectClaim(id, now) {
 				return false, fmt.Errorf("%s", t.s("找不到这条画像线索", "portrait claim not found"))
+			}
+			// Enrich portrait tombstone with any resolved L0->LedgerRef link so both stores share exact lineage.
+			if rejRef != "" {
+				pt.AddLineageTombstone(entry.LineageTombstone{
+					LedgerRef:       rejRef,
+					EvidenceIDs:     rejEvIDs,
+					TextFingerprint: rejText,
+					MarkedBy:        "portrait_reject",
+					MarkedAt:        now,
+					Reason:          "portrait_rejected",
+				})
 			}
 			return true, nil
 		})
 		if err == nil {
+			// Path A: synchronously write shared tombstone, retire & counter-mark matching ledger rules,
+			// and invalidate memory caches so rejected claims never resurrect from ledger sync.
+			today := a.localDay()
+			a.syncLedgerRejection(rejRef, rejEvIDs, rejText, "portrait_reject", today, "portrait_rejected", "portrait_reject:"+id+"@"+today)
+			a.invalidateMemoryCaches()
+			a.warmMemoryPoolAsync()
 			toast = t.s("已移出画像", "Removed from portrait")
 			if s.Open == "pt:"+id {
 				s.Open = "portrait"
@@ -158,13 +212,29 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		if val == "" {
 			return t.s("正文不能是空的；要移出这条请点「不对」", "Text cannot be empty; use Wrong to remove"), true, nil
 		}
+		var restoredRef string
+		var restoredEvIDs []string
+		var wasRejected bool
 		err = a.mutatePortrait(func(st *store.State, pt *portrait.Portrait, now string) (bool, error) {
+			if cl, ok := pt.FindClaim(id); ok && cl.Status == entry.PortraitStatusRejected {
+				wasRejected = true
+				restoredRef = portrait.ClaimLedgerRef(cl)
+				restoredEvIDs = portrait.ClaimBaseEvidenceIDs(cl)
+			}
 			if !pt.EditClaim(id, val, now) {
 				return false, fmt.Errorf("%s", t.s("找不到这条画像线索", "portrait claim not found"))
 			}
 			return true, nil
 		})
 		if err == nil {
+			if wasRejected {
+				if h := a.ensureLedger(); h != nil {
+					_ = h.Update(func(ls *ledger.State) (bool, error) {
+						return ls.RemoveLineageTombstone(restoredRef, restoredEvIDs) > 0, nil
+					})
+				}
+				a.invalidateMemoryCaches()
+			}
 			toast = t.s("改好了：已确认并锁定你的表述", "Saved: confirmed and locked your wording")
 		}
 	case act == "ledger:map":
@@ -180,7 +250,7 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		}
 	case strings.HasPrefix(act, "ledger:confirm:") || strings.HasPrefix(act, "ledger:promote:") ||
 		strings.HasPrefix(act, "ledger:demote:") || strings.HasPrefix(act, "ledger:retire:") ||
-		strings.HasPrefix(act, "ledger:edit:"):
+		strings.HasPrefix(act, "ledger:edit:") || strings.HasPrefix(act, "ledger:unhard:"):
 		verb, id, _ := strings.Cut(strings.TrimPrefix(act, "ledger:"), ":")
 		if verb == "edit" && strings.TrimSpace(values["text"]) == "" {
 			return t.s("规则正文不能是空的", "Rule text cannot be empty"), true, nil
@@ -191,17 +261,48 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		}
 		_ = h.Reload()
 		today := a.localDay()
+		var retiredRef, retiredText string
+		var retiredEvIDs []string
+		var restoredRetired bool
 		err = h.Update(func(ls *ledger.State) (bool, error) {
 			ok := false
 			switch verb {
 			case "confirm":
+				if r := ls.Resolve(id); r != nil && r.Status == ledger.StatusRetired {
+					restoredRetired = true
+					retiredRef = r.ID
+					retiredEvIDs = r.BaseEvidenceIDs()
+					retiredText = r.Text
+				}
 				ok = ls.ConfirmRule(id, "user", today, false)
+				if ok && restoredRetired {
+					ls.RemoveLineageTombstone(retiredRef, retiredEvIDs)
+				}
 			case "promote":
+				if r := ls.Resolve(id); r != nil && r.Status == ledger.StatusRetired {
+					restoredRetired = true
+					retiredRef = r.ID
+					retiredEvIDs = r.BaseEvidenceIDs()
+					retiredText = r.Text
+				}
 				ok = ls.PromoteHard(id, ledger.HardUserConfirmed, today)
+				if ok && restoredRetired {
+					ls.RemoveLineageTombstone(retiredRef, retiredEvIDs)
+				}
 			case "demote":
 				ok = ls.DemoteRule(id, today)
+			case "unhard":
+				ok = ls.StepDownHard(id, today)
 			case "retire":
+				if r := ls.Resolve(id); r != nil {
+					retiredRef = r.ID
+					retiredEvIDs = r.BaseEvidenceIDs()
+					retiredText = r.Text
+				}
 				ok = ls.RetireRule(id, today)
+				if ok && (retiredRef != "" || len(retiredEvIDs) > 0) {
+					ls.RetireByLineage(retiredRef, retiredEvIDs, retiredText, "ledger_retire", today, "retired")
+				}
 			case "edit":
 				ok = ls.EditRuleText(id, strings.TrimSpace(values["text"]), today)
 			}
@@ -211,6 +312,15 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 			return true, nil
 		})
 		if err == nil {
+			if verb == "retire" {
+				// Path B: synchronously write shared tombstone into portrait and reject matching claims.
+				a.syncPortraitRejection(retiredRef, retiredEvIDs, retiredText, "ledger_retire", time.Now().UTC().Format(time.RFC3339), "ledger_retired")
+			} else if restoredRetired {
+				_ = a.mutatePortrait(func(_ *store.State, pt *portrait.Portrait, _ string) (bool, error) {
+					return pt.RemoveLineageTombstone(retiredRef, retiredEvIDs, retiredText) > 0, nil
+				})
+			}
+			a.invalidateMemoryCaches()
 			a.warmMemoryPoolAsync()
 			switch verb {
 			case "confirm":
@@ -219,6 +329,8 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 				toast = t.s("已升级为 [硬] 硬规则，优先进入常驻", "Promoted to [Hard] rule for top standing priority")
 			case "demote":
 				toast = t.s("已降级并撤出常驻", "Rule demoted out of standing")
+			case "unhard":
+				toast = t.s("已撤销再犯升格，回到生效", "Escalation undone; the rule is active again")
 			case "retire":
 				toast = t.s("已标错并移出账本", "Rule retired from ledger")
 				if s.Open == "lr:"+id {
@@ -238,7 +350,7 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 			if err := c.SetPersonFocus(who, personName(st, who, t), wantFocus); err != nil {
 				return false, err
 			}
-			people.RefreshFocusTiers(st.Contacts, c.Cfg.FocusLimit(), a.localDay())
+			people.RefreshFocusTiers(c.St.MutateContacts(), c.Config().FocusLimit(), a.localDay())
 			return false, nil
 		})
 		if err == nil {
@@ -321,6 +433,52 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 				return t.s("正文不能是空的；要去掉这条请用「删掉」", "The text cannot be empty; use Delete to remove the entry"), true, nil
 			}
 		}
+		if verb == curate.ActRestore {
+			a.ensureLiveDeltaHooks()
+			deltaEvs, _ := a.buildLiveDeltaTombstoneEvents(store.LiveDeltaRestore, []string{id}, "user", "", "")
+			appended, _, aerr := c.St.LiveDelta().AppendBatch(deltaEvs)
+			if aerr != nil {
+				return "", true, aerr
+			}
+			a.invalidateMemoryCaches()
+			if unlock, ok := c.TryLockPrimary(); ok {
+				err = c.UserAct(id, curate.ActRestore, "")
+				if err == nil {
+					for _, ev := range appended {
+						a.onLiveDeltaRestoreLocked(ev)
+						if c.St.S.AppliedLiveDelta == nil {
+							c.St.S.AppliedLiveDelta = map[string]string{}
+						}
+						c.St.S.AppliedLiveDelta[ev.EventID] = ev.At
+					}
+					var maxSeq uint64
+					for _, ev := range appended {
+						if ev.Seq > maxSeq {
+							maxSeq = ev.Seq
+						}
+					}
+					if drainSeq, _, _ := c.DrainLiveDeltaLocked(); drainSeq > maxSeq {
+						maxSeq = drainSeq
+					}
+					err = c.St.Save()
+					if err == nil {
+						c.Publish()
+						_ = c.TruncateLiveDeltaAfterPublish(maxSeq)
+					}
+				}
+				unlock()
+				if err == nil {
+					a.invalidateMemoryCaches()
+					a.warmMemoryPoolAsync()
+					toast = t.s("恢复了；已立即回到本地出口", "Restored; immediately active on local exits")
+				}
+			} else {
+				a.warmMemoryPoolAsync()
+				a.scheduleLiveDeltaDrain()
+				toast = t.s("已立即恢复；后台整理结束后同步写入主库", "Restored immediately via LiveDelta; primary state will persist after the active pass")
+			}
+			break
+		}
 		err = write(func(st *store.State) (bool, error) {
 			return verb == curate.ActDelete || verb == curate.ActCatAdd || verb == curate.ActCatRemove, c.UserAct(id, verb, value)
 		})
@@ -342,7 +500,71 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		})
 		toast = t.s("按你选的那条：另一条撤出出口，还留着", "Kept the one you picked; the other is withdrawn from the exits and kept")
 	case act == "mark":
+		// When marking entries wrong/right while Daily/Weekly holds runMu/St.Lock(), write lock-free
+		// to live-delta.jsonl so local exits update in < 1s without blocking UI actions.
+		hasSpeakerCheck := false
+		var wrongIDs, wrongUnsupIDs, rightIDs []string
+		for k, v := range values {
+			if v == "" || v == "none" {
+				continue
+			}
+			switch {
+			case strings.HasPrefix(k, "s:"):
+				hasSpeakerCheck = true
+			case strings.HasPrefix(k, "m:"):
+				id := strings.TrimPrefix(k, "m:")
+				switch v {
+				case curate.ActWrong:
+					wrongIDs = append(wrongIDs, id)
+				case "unsupported":
+					wrongUnsupIDs = append(wrongUnsupIDs, id)
+				case curate.ActRight:
+					rightIDs = append(rightIDs, id)
+				}
+			}
+		}
+		if !hasSpeakerCheck && (len(wrongIDs)+len(wrongUnsupIDs)+len(rightIDs) > 0) {
+			a.ensureLiveDeltaHooks()
+			var batch []store.LiveDeltaEvent
+			if len(wrongIDs) > 0 {
+				evs, _ := a.buildLiveDeltaTombstoneEvents(store.LiveDeltaMarkWrong, wrongIDs, "user", "", "")
+				batch = append(batch, evs...)
+			}
+			if len(wrongUnsupIDs) > 0 {
+				evs, _ := a.buildLiveDeltaTombstoneEvents(store.LiveDeltaMarkWrong, wrongUnsupIDs, "user", "unsupported", "")
+				batch = append(batch, evs...)
+			}
+			if len(rightIDs) > 0 {
+				evs, _ := a.buildLiveDeltaTombstoneEvents(store.LiveDeltaRestore, rightIDs, "user", "", "")
+				batch = append(batch, evs...)
+			}
+			if unlock, ok := c.TryLockPrimary(); !ok {
+				if _, _, aerr := c.St.LiveDelta().AppendBatch(batch); aerr != nil {
+					return "", true, aerr
+				}
+				a.invalidateMemoryCaches()
+				a.warmMemoryPoolAsync()
+				a.scheduleLiveDeltaDrain()
+				// The verdict is durably queued via LiveDelta; mirror the
+				// double-key correction events from the current entries (slot,
+				// value and evidence coordinates are unchanged by the verdict).
+				a.syncCorrectionVerdictIDs(wrongIDs, curate.ActWrong)
+				a.syncCorrectionVerdictIDs(wrongUnsupIDs, curate.ActWrong)
+				a.syncCorrectionVerdictIDs(rightIDs, curate.ActRight)
+				if len(wrongIDs)+len(wrongUnsupIDs) > 0 {
+					toast = t.s("记成不对：已立即撤出本地出口，后台整理结束后同步主库", "Marked wrong: suppressed immediately via LiveDelta; primary state will persist after the active pass")
+				} else {
+					toast = t.s("记下了：已立即生效，后台整理结束后同步主库", "Noted immediately via LiveDelta; primary state will persist after the active pass")
+				}
+				break
+			} else {
+				unlock()
+			}
+		}
 		n := 0
+		// IDs whose verdict actually changed in this commit, used to append the
+		// matching corrections.jsonl tombstone/untombstone events.
+		var changedWrongIDs, changedRightIDs []string
 		err = write(func(st *store.State) (bool, error) {
 			withdraw := false
 			for k, v := range values {
@@ -352,6 +574,9 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 				switch {
 				case strings.HasPrefix(k, "m:"):
 					id := strings.TrimPrefix(k, "m:")
+					if st.Entries[id] == nil {
+						_, _ = c.St.FaultIn(id) // marked from a page that listed it before it went cold
+					}
 					e := st.Entries[id]
 					if e == nil || lastMark(e.Verdicts) == v {
 						continue
@@ -365,6 +590,11 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 					}
 					n++
 					withdraw = withdraw || verb == curate.ActWrong
+					if verb == curate.ActWrong {
+						changedWrongIDs = append(changedWrongIDs, id)
+					} else if verb == curate.ActRight {
+						changedRightIDs = append(changedRightIDs, id)
+					}
 				case strings.HasPrefix(k, "s:"):
 					for _, chk := range st.SpeakerChecks {
 						if speakerKey(chk) == k {
@@ -384,6 +614,10 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 			if values != nil && slices.ContainsFunc(mapValues(values), func(v string) bool { return v == "wrong" || v == "unsupported" }) {
 				toast = t.s("记成不对：已撤出出口，留作反例", "Marked wrong: withdrawn from the exits and kept as a counter-example")
 			}
+			// Sync double-key correction events for the verdict transitions
+			// just committed (wrong -> tombstone, right -> untombstone).
+			a.syncCorrectionVerdictIDs(changedWrongIDs, curate.ActWrong)
+			a.syncCorrectionVerdictIDs(changedRightIDs, curate.ActRight)
 		}
 	case act == "switch":
 		for k, v := range values {
@@ -457,7 +691,7 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 			return t.s("选一个人", "Pick someone"), true, nil
 		}
 		err = write(func(st *store.State) (bool, error) {
-			people.Set(st.Contacts, who, personName(st, who, t), choice, time.Now().In(c.Loc).Format("2006-01-02"))
+			people.Set(c.St.MutateContacts(), who, personName(st, who, t), choice, time.Now().In(c.Loc).Format("2006-01-02"))
 			return choice == people.Removed, nil
 		})
 		toast = map[string]string{people.Added: t.s("加到名单了", "Added to the list"), people.Removed: t.s("移出名单了", "Removed from the list")}[choice]
@@ -545,7 +779,7 @@ func (a *app) withdraw(ctx context.Context) {
 	c := a.c
 	s := c.St.S
 	// Keep profile-summary.json immediately consistent whenever an entry is withdrawn or marked wrong.
-	profLang := c.Cfg.Language
+	profLang := c.Config().Language
 	if profLang == "" {
 		profLang = c.Lang
 	}
@@ -556,32 +790,43 @@ func (a *app) withdraw(ctx context.Context) {
 	if len(in) == 0 {
 		return // nothing in any exit yet
 	}
-	clone, err := s.Clone(time.Now())
-	if err != nil {
-		a.logf("enkeep-memory: withdraw: %v", err)
-		return
-	}
-	for id, e := range clone.Entries {
+	// Build a lightweight shallow projection containing only currently exported entries and People cards
+	// (eliminates full State.Clone() on user withdrawal actions).
+	sub := *s
+	sub.Entries = make(map[string]*entry.Entry, len(in)+64)
+	for id, e := range s.Entries {
 		// Cards stay: their evaluations and inferences make never_quote.txt, and their tips exit E.
-		if len(in[id]) == 0 && e.Facet != entry.People {
-			delete(clone.Entries, id)
+		if len(in[id]) > 0 || e.Facet == entry.People {
+			sub.Entries[id] = e
 		}
 	}
-	lang := c.Cfg.Language
+	sub.Exits = store.CloneExits(s.Exits)
+	localMut := func(id string) *entry.Entry {
+		e := sub.Entries[id]
+		if e == nil {
+			return nil
+		}
+		cp := e.Clone()
+		sub.Entries[id] = cp
+		return cp
+	}
+	lang := c.Config().Language
 	if lang == "" {
 		lang = c.Lang
 	}
 	var projects []entry.KBProject
-	if clone.Exits != nil {
-		projects = clone.Exits.Projects
+	if sub.Exits != nil {
+		projects = sub.Exits.Projects
 	}
-	rep, err := exits.Compile(ctx, clone, exits.Options{Dir: c.St.Dir, Lang: lang, Loc: c.Loc, Hub: c.Hub, Run: "page", Projects: projects,
-		Event: func(ev entry.Event) { _ = c.St.AppendEvents(ev) }, Logf: a.logf})
+	claimsIn := a.claimsInputForState(&sub)
+	rep, err := exits.Compile(ctx, &sub, exits.Options{Dir: c.St.Dir, Lang: lang, Loc: c.Loc, Hub: c.Hub, Run: "page", Projects: projects,
+		ClaimsSource: claimsIn.Source, ClaimsBase: claimsIn.Base,
+		Event: func(ev entry.Event) { _ = c.St.AppendEvents(ev) }, MutateEntry: localMut, Logf: a.logf})
 	if err != nil {
 		a.logf("enkeep-memory: withdraw: %v", err)
 		return
 	}
-	s.Exits = clone.Exits
+	s.Exits = sub.Exits
 	if rep.Deferred {
 		a.logf("enkeep-memory: withdraw: exit A held back (it would add entries)")
 	}
@@ -595,16 +840,26 @@ func (a *app) mutatePortrait(fn func(st *store.State, pt *portrait.Portrait, now
 	}
 	a.c.St.Lock()
 	defer a.c.St.Unlock()
+	return a.mutatePortraitLocked(fn)
+}
+
+// mutatePortraitLocked executes fn against portrait.json assuming the caller already holds a.c.St.Lock().
+func (a *app) mutatePortraitLocked(fn func(st *store.State, pt *portrait.Portrait, now string) (bool, error)) error {
+	if a.c == nil || a.c.St == nil {
+		return fmt.Errorf("curator not ready")
+	}
 	pt, err := portrait.LoadExisting(a.c.St.Dir)
 	if err != nil {
 		return err
 	}
 	if pt == nil {
 		pt = portrait.Build(a.c.St.S, portrait.BuildOptions{
-			Now:         time.Now(),
-			Lang:        a.prefLang(),
-			DataThrough: latestActiveDay(a.c.St.S),
-			LedgerItems: a.ledgerResidentItems(),
+			Now:                time.Now(),
+			Lang:               a.prefLang(),
+			DataThrough:        latestActiveDay(a.c.St.S),
+			LedgerItems:        a.ledgerResidentItems(a.c.St.S),
+			RejectedLineages:   a.sharedRejectedLineages(),
+			ApplicabilityMerge: a.applicabilityMergeMode(),
 		})
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -617,6 +872,9 @@ func (a *app) mutatePortrait(fn func(st *store.State, pt *portrait.Portrait, now
 	}
 	if err := portrait.Save(a.c.St.Dir, pt); err != nil {
 		return err
+	}
+	if err := portrait.RecordShadowSnapshot(a.c.St.Dir, pt, time.Now()); err != nil {
+		a.logf("portrait shadow snapshot not written: %v", err)
 	}
 	a.setPortrait(pt)
 	a.warmMemoryPoolAsync()

@@ -12,12 +12,15 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/convsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/graph"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memguard"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
@@ -48,7 +51,7 @@ var ProposalKinds = map[string]struct {
 	"rule_reconcile":    {"medium", "规则合并或反例降级", false},
 }
 
-// HighLeverageWeeklyCap bounds the weekly curated confirmation queue to 4 high-leverage Tier 2 kinds (v0.5 §3.2).
+// HighLeverageWeeklyCap bounds the weekly curated confirmation queue for the 4 high-leverage Tier 2 kinds.
 const HighLeverageWeeklyCap = 5
 
 // HighLeverageProposalKinds are the four Tier 2 confirmation kinds surfaced to the user for quick sign-off.
@@ -93,10 +96,11 @@ func (c *Curator) propose(kind, title, detail, target string, ch Change, items [
 			return p // the same proposal is never made twice, whatever became of the first
 		}
 	}
+	c.St.MutateProposals()
 	c.St.S.NextProp++
 	p := &store.Proposal{ID: fmt.Sprintf("K-%04d", c.St.S.NextProp), Kind: kind, Risk: spec.Risk, Title: title, Detail: detail,
 		Target: target, Change: raw, Items: items, Evidence: ev, Key: key, Status: "pending", Created: c.today(),
-		Shadow: c.Cfg.Shadow(c.St.S.Installed, c.now())}
+		Shadow: c.Config().Shadow(c.St.S.Installed, c.now())}
 	if needs != "" {
 		p.Status, p.Needs = "blocked", needs
 	}
@@ -154,11 +158,21 @@ func nodeName(g *store.Graph, id string) string {
 
 // expire: a proposal shown and left alone for proposal_expiry_days lapses, and nothing changes (the clock starts
 // when it was first shown, so nothing lapses unseen). person_card uses in-place replacement when a newer card
-// arrives and never silently expires while no replacement card exists (v0.5 §3.2).
+// arrives and never silently expires while no replacement card exists.
 func (c *Curator) expire() int {
-	n := 0
-	cut := addDays(c.today(), -c.Cfg.ProposalExpiryDays)
+	cut := addDays(c.today(), -c.Config().ProposalExpiryDays)
+	needMutate := false
 	for _, p := range c.St.S.Proposals {
+		if p.Kind != "person_card" && (p.Status == "pending" || p.Status == "later") && p.Shown != "" && p.Shown <= cut {
+			needMutate = true
+			break
+		}
+	}
+	if !needMutate {
+		return 0
+	}
+	n := 0
+	for _, p := range c.St.MutateProposals() {
 		if p.Kind == "person_card" {
 			continue
 		}
@@ -199,9 +213,19 @@ func (c *Curator) markShownLocked(ids []string) {
 	for _, id := range ids {
 		want[id] = struct{}{}
 	}
+	needMutate := false
+	for _, p := range c.St.S.Proposals {
+		if _, ok := want[p.ID]; ok && p.Shown == "" {
+			needMutate = true
+			break
+		}
+	}
+	if !needMutate {
+		return
+	}
 	today := c.today()
 	changed := false
-	for _, p := range c.St.S.Proposals {
+	for _, p := range c.St.MutateProposals() {
 		if _, ok := want[p.ID]; ok && p.Shown == "" {
 			p.Shown = today
 			changed = true
@@ -217,6 +241,10 @@ func (c *Curator) markShownLocked(ids []string) {
 func (c *Curator) Decide(ctx context.Context, id, action, value string) (string, error) {
 	c.St.Lock()
 	defer c.St.Unlock()
+	if c.St.S.Proposal(id) == nil {
+		return "", fmt.Errorf("没有 %s", id)
+	}
+	c.St.MutateProposals()
 	p := c.St.S.Proposal(id)
 	if p == nil {
 		return "", fmt.Errorf("没有 %s", id)
@@ -302,9 +330,15 @@ func (c *Curator) apply(ctx context.Context, p *store.Proposal, action string, a
 	}
 	switch p.Kind {
 	case "item_conflict":
+		releaseItems, ierr := c.St.AcquireItems()
+		if ierr != nil {
+			return "", ierr
+		}
+		defer releaseItems()
+		items := c.St.MutateItems()
 		keep := strings.TrimPrefix(action, "keep:")
 		for _, id := range ch.IDs {
-			if it := c.St.S.Items[id]; it != nil && id != keep {
+			if it := items[id]; it != nil && id != keep {
 				it.Status = "superseded"
 			} else if it != nil {
 				it.Status = "active"
@@ -312,9 +346,10 @@ func (c *Curator) apply(ctx context.Context, p *store.Proposal, action string, a
 			}
 		}
 	case "graph_conflict":
+		g := c.St.MutateGraph()
 		keep := strings.TrimPrefix(action, "keep:")
 		for _, id := range ch.IDs {
-			if a := c.St.S.Graph.Assertions[id]; a != nil {
+			if a := g.Assertions[id]; a != nil {
 				if id == keep {
 					a.Status, a.Source = "active", "user"
 				} else {
@@ -323,7 +358,7 @@ func (c *Curator) apply(ctx context.Context, p *store.Proposal, action string, a
 			}
 		}
 	case "graph_merge":
-		b := &graph.Builder{G: c.St.S.Graph, Today: c.today()}
+		b := &graph.Builder{G: c.St.MutateGraph(), Today: c.today()}
 		if err := b.Merge(ch.From, ch.Into, p.ID); err != nil {
 			return "", err
 		}
@@ -344,6 +379,10 @@ func (c *Curator) apply(ctx context.Context, p *store.Proposal, action string, a
 			return msg, nil // not kept by the hub: blocked again
 		}
 	case "portrait_fact", "guardrail_new", "rule_promote_hard", "rule_reconcile":
+		// These rewrite entries named in the change and the ones they rest on: every entry has to be at hand.
+		if err := c.St.EnsureColdFor(); err != nil {
+			return "", err
+		}
 		if err := c.applyHighLeverage(p, ch, run, durable); err != nil {
 			return "", err
 		}
@@ -356,9 +395,17 @@ func (c *Curator) apply(ctx context.Context, p *store.Proposal, action string, a
 			return "", err
 		}
 		p.ApplyLog = id
-		for _, iid := range p.Items {
-			if it := c.St.S.Items[iid]; it != nil {
-				it.Pinned = true
+		if len(p.Items) > 0 {
+			releaseItems, ierr := c.St.AcquireItems()
+			if ierr != nil {
+				return "", ierr
+			}
+			defer releaseItems()
+			items := c.St.MutateItems()
+			for _, iid := range p.Items {
+				if it := items[iid]; it != nil {
+					it.Pinned = true
+				}
 			}
 		}
 	}
@@ -561,13 +608,14 @@ func (c *Curator) UndoRun(ctx context.Context, run string) (undone int, skipped 
 }
 
 func (c *Curator) undo(ctx context.Context, a *store.Applied) error {
+	c.St.MutateProposals()
 	p := c.St.S.Proposal(a.Proposal)
 	if a.Kind == "graph_merge" {
 		var ch Change
 		if p != nil {
 			_ = json.Unmarshal(p.Change, &ch)
 		}
-		b := &graph.Builder{G: c.St.S.Graph, Today: c.today()}
+		b := &graph.Builder{G: c.St.MutateGraph(), Today: c.today()}
 		if err := b.Unmerge(ch.From); err != nil {
 			return err
 		}
@@ -640,9 +688,16 @@ func (c *Curator) undo(ctx context.Context, a *store.Applied) error {
 	a.Undone = c.today()
 	if p != nil {
 		p.Status = "undone"
-		for _, iid := range p.Items {
-			if it := c.St.S.Items[iid]; it != nil {
-				it.Pinned = false
+		if len(p.Items) > 0 {
+			releaseItems, ierr := c.St.AcquireItems()
+			if ierr == nil {
+				defer releaseItems()
+				items := c.St.MutateItems()
+				for _, iid := range p.Items {
+					if it := items[iid]; it != nil {
+						it.Pinned = false
+					}
+				}
 			}
 		}
 	}
@@ -692,6 +747,7 @@ func (c *Curator) Recover(ctx context.Context) error {
 }
 
 func (c *Curator) recoverProposal(ctx context.Context, w *store.ProposalWAL) error {
+	c.St.MutateProposals()
 	p := c.St.S.Proposal(w.Proposal)
 	if p == nil {
 		// A weekly pass can make its first automatic write before the new proposal itself reached state.json.
@@ -716,38 +772,116 @@ func (c *Curator) recoverProposal(ctx context.Context, w *store.ProposalWAL) err
 	return c.checkpointProposal(p)
 }
 
+// autoApplySaveBatch controls how many WAL-protected proposals are batched per streaming state.json Save()
+// during autoApply.
+const autoApplySaveBatch = 10
+
 // autoApply applies pending proposals of the kinds enabled in AutoApplyKinds, never high-risk ones, never in shadow
 // mode, and never while a kind's negative-feedback circuit breaker is tripped. Tier 1 safe writeback kinds
-// (person_card) bypass the v[1] < 10 cold-start deadlock (v0.5 §3.2) and instead enforce profile schema checks,
+// (person_card) bypass the v[1] < 10 cold-start deadlock and instead enforce profile schema checks,
 // hub release gating, WAL + readback + Undo, and the 2-undo circuit breaker.
 func (c *Curator) autoApply(ctx context.Context, run string, checkpoint bool) (applied int) {
+	return c.autoApplyWithLock(ctx, run, checkpoint, false)
+}
+
+func (c *Curator) autoApplyWithLock(ctx context.Context, run string, checkpoint, lockStore bool) (applied int) {
+	if lockStore {
+		c.St.Lock()
+	}
 	c.ReleaseProfiles()
-	if c.Cfg.Shadow(c.St.S.Installed, c.now()) || len(c.Cfg.AutoApplyKinds) == 0 {
+	cfg := c.Config()
+	if cfg.Shadow(c.St.S.Installed, c.now()) || len(cfg.AutoApplyKinds) == 0 {
+		if lockStore {
+			c.St.Unlock()
+		}
 		return 0
 	}
 	prec := c.Precision()
+	// Snapshot candidate proposal IDs so releasing c.St.Lock() between proposals is slice-safe.
+	ids := make([]string, 0, len(c.St.S.Proposals))
 	for _, p := range c.St.S.Proposals {
-		if p.Status != "pending" || p.Shadow || p.Risk == "high" || !slices.Contains(c.Cfg.AutoApplyKinds, p.Kind) {
+		if p.Status == "pending" && !p.Shadow && p.Risk != "high" && slices.Contains(cfg.AutoApplyKinds, p.Kind) {
+			ids = append(ids, p.ID)
+		}
+	}
+	if lockStore {
+		c.St.Unlock()
+	}
+
+	var pendingWALs []string
+	flushWALsLocked := func() {
+		if !checkpoint || len(pendingWALs) == 0 {
+			return
+		}
+		if err := c.St.Save(); err != nil {
+			// Leave WALs intact on disk so Recover() replays cleanly on restart.
+			c.logf("autoApply batch save (%d proposals): %v", len(pendingWALs), err)
+			return
+		}
+		for _, pid := range pendingWALs {
+			if err := c.St.CompleteProposalWAL(pid); err != nil {
+				c.logf("proposal %s complete WAL: %v", pid, err)
+			}
+		}
+		pendingWALs = pendingWALs[:0]
+	}
+
+	for _, pid := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		if lockStore {
+			c.St.Lock()
+		}
+		cfg := c.Config()
+		p := c.St.S.Proposal(pid)
+		if p == nil || p.Status != "pending" || p.Shadow || p.Risk == "high" || !slices.Contains(cfg.AutoApplyKinds, p.Kind) {
+			if lockStore {
+				c.St.Unlock()
+			}
 			continue
 		}
 		if c.AutoApplyTripped(p.Kind) {
+			if lockStore {
+				c.St.Unlock()
+			}
 			continue
 		}
 		if isTier1AutoApplyKind(p.Kind) {
 			var ch Change
 			if json.Unmarshal(p.Change, &ch) != nil || ch.Profile == nil {
+				if lockStore {
+					c.St.Unlock()
+				}
 				continue
 			}
 			if err := kbsrc.CheckProfile(outgoingProfile(ch.Profile)); err != nil {
+				if lockStore {
+					c.St.Unlock()
+				}
 				continue
 			}
 		} else {
 			v := prec[p.Kind]
-			if v[1] < 10 || float64(v[0])/float64(v[1]) < c.Cfg.AutoApplyMinPrecision {
+			if v[1] < 10 || float64(v[0])/float64(v[1]) < cfg.AutoApplyMinPrecision {
+				if lockStore {
+					c.St.Unlock()
+				}
 				continue
 			}
 		}
-		if flagged(c.St.S, p) {
+		if c.isProposalFlagged(p) {
+			if lockStore {
+				c.St.Unlock()
+			}
+			continue
+		}
+		c.St.MutateProposals()
+		p = c.St.S.Proposal(pid)
+		if p == nil {
+			if lockStore {
+				c.St.Unlock()
+			}
 			continue
 		}
 		_, err := c.apply(ctx, p, "accept", true, run, checkpoint)
@@ -756,9 +890,22 @@ func (c *Curator) autoApply(ctx context.Context, run string, checkpoint bool) (a
 		}
 		var conflict *kbsrc.Conflict
 		if checkpoint && (err == nil || errors.As(err, &conflict)) {
-			if err := c.checkpointProposal(p); err != nil {
-				c.logf("proposal %s checkpoint: %v", p.ID, err)
+			pendingWALs = append(pendingWALs, p.ID)
+			if len(pendingWALs) >= autoApplySaveBatch {
+				flushWALsLocked()
 			}
+		}
+		if lockStore {
+			c.St.Unlock()
+		}
+	}
+	if len(pendingWALs) > 0 {
+		if lockStore {
+			c.St.Lock()
+		}
+		flushWALsLocked()
+		if lockStore {
+			c.St.Unlock()
 		}
 	}
 	return applied
@@ -767,6 +914,24 @@ func (c *Curator) autoApply(ctx context.Context, run string, checkpoint bool) (a
 func flagged(s *store.State, p *store.Proposal) bool {
 	for _, id := range p.Items {
 		if it := s.Items[id]; it != nil && len(it.Flags) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Curator) isProposalFlagged(p *store.Proposal) bool {
+	if flagged(c.St.S, p) {
+		return true
+	}
+	if len(p.Items) == 0 || !c.St.HasItemsSidecar() {
+		return false
+	}
+	for _, id := range p.Items {
+		if c.St.S.Items[id] != nil {
+			continue
+		}
+		if it, ok, _ := c.St.LookupItem(id); ok && it != nil && len(it.Flags) > 0 {
 			return true
 		}
 	}
@@ -790,17 +955,95 @@ func (c *Curator) Unacked() []*store.Proposal {
 // proposals about it. Automatic migration backups are scrubbed with the same predicate. Ids of a source start with
 // "<source>-".
 func (c *Curator) Forget(source string) (removed int, err error) {
+	return c.ForgetSources([]string{source})
+}
+
+// ForgetSources coalesces one or more forgotten source prefixes into a single pass over state, events.jsonl,
+// archived event segments, cold archives, and migration backups, serialized with background curation via runMu.
+func (c *Curator) ForgetSources(sources []string) (removed int, err error) {
+	var clean []string
+	for _, src := range sources {
+		src = strings.TrimSpace(src)
+		if src != "" && !slices.Contains(clean, src) {
+			clean = append(clean, src)
+		}
+	}
+	if len(clean) == 0 {
+		return 0, nil
+	}
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
 	c.St.Lock()
 	defer c.St.Unlock()
+	prefixes := make([]string, len(clean))
+	needles := make([][]byte, len(clean))
+	for i, src := range clean {
+		prefixes[i] = src + "-"
+		needles[i] = []byte(src + "-")
+	}
+	releaseDone := func() {}
+	if doneHit, herr := c.St.HasDoneIndexMatch(needles); herr != nil || doneHit {
+		rel, derr := c.St.AcquireDone()
+		if derr != nil {
+			return 0, derr
+		}
+		releaseDone = rel
+	}
+	defer releaseDone()
+	// What the source left in the cold tier goes too: the tier comes in, and its release writes a generation without it
+	// and removes the old segment files.
+	releaseCold, cerr := c.holdCold()
+	if cerr != nil {
+		return 0, cerr
+	}
+	defer releaseCold()
+	c.St.BeginEventBatch()
+	defer func() { _ = c.St.EndEventBatch() }()
 	from := func(ref string) bool {
 		_, id, _ := strings.Cut(ref, "/")
-		return strings.HasPrefix(id, source+"-")
+		for _, pfx := range prefixes {
+			if strings.HasPrefix(id, pfx) {
+				return true
+			}
+		}
+		return false
 	}
-	removed = c.forget(from)
-	err = errors.Join(c.St.Save(), c.St.EditBackups(func(raw []byte) ([]byte, error) {
+	nextForgetEpoch := c.recordForgetSourcesInMemory(clean, c.St.S.ForgetEpoch)
+	drainSeq, _, _ := c.drainLiveDeltaKeepEpochsLocked()
+	removed, stateChanged, ferr := c.forgetWithStatus(from)
+	if ferr != nil {
+		return removed, ferr
+	}
+	var saveErr error
+	if endSeq, _, derr := c.drainLiveDeltaKeepEpochsLocked(); derr == nil && endSeq > drainSeq {
+		drainSeq = endSeq
+	}
+	if removed > 0 || stateChanged || !c.trySkipZeroHitForgetLocked(clean, drainSeq) {
+		c.St.S.ForgetEpoch = nextForgetEpoch
+		if c.St.S.ForgottenSources == nil {
+			c.St.S.ForgottenSources = map[string]uint64{}
+		}
+		for _, src := range clean {
+			c.St.S.ForgottenSources[src] = nextForgetEpoch
+		}
+		stage1 := func() error {
+			if c.St.HasColdTier() {
+				// The cold generation without the source is committed before state.json shrinks: no crash can bring
+				// back from the old segments what was forgotten.
+				return c.St.RetierHeld()
+			}
+			return c.St.Save()
+		}
+		_, saveErr = c.commitTwoPhaseLocked(stage1, drainSeq)
+	}
+	backupErr := c.St.EditBackupsIfContainsAny(needles, func(raw []byte) ([]byte, error) {
 		return c.forgetBackup(raw, from)
-	}))
-	c.Publish()
+	})
+	err = errors.Join(saveErr, backupErr)
+	releaseDone()
+	if removed > 0 || stateChanged {
+		memguard.Reclaim("forget")
+	}
 	return removed, err
 }
 
@@ -820,8 +1063,8 @@ func (c *Curator) forgetBackup(raw []byte, from func(ref string) bool) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
-	bc := *c
-	bc.St = &store.Store{Dir: c.St.Dir, S: after, Now: c.St.Now}
+	// Dir: "" and NoEvents: true prevent backup diffing from re-scanning real events.jsonl, raw/, or archive/.
+	bc := c.CloneForIsolatedRun(&store.Store{Dir: "", S: after, Now: c.St.Now, NoEvents: true}, nil)
 	bc.forget(from)
 	changed, err := json.Marshal(after)
 	if err != nil {
@@ -1063,39 +1306,186 @@ func marshalBackupArray(array []json.RawMessage) json.RawMessage {
 	return append(out, ']')
 }
 
-// reconcile forgets every entity the curator derived data from that the knowledge base no longer has.
-func (c *Curator) reconcile(ctx context.Context) int {
-	gone := map[string]bool{}
-	for _, d := range c.St.S.Done {
-		if d.Chat == "" || gone[d.Chat] {
-			continue
-		}
-		kind, id, _ := strings.Cut(d.Chat, "/")
-		if _, err := c.Src.Get(ctx, kind, id); errors.Is(err, kbsrc.ErrNotFound) {
-			gone[d.Chat] = true
-		}
+// reconcileWorkers bounds concurrent kb.get RPCs during S08_reconcile.
+const reconcileWorkers = 4
+
+// isReconcilableKBRef reports whether ref names a real knowledge-base entity backed by kb.get.
+// Empty refs and non-KB source prefixes (memory/, ledger/, agents/, asks/, todos/, about/, chats/persona-*)
+// return ok=false so reconcile never issues redundant or bogus kb.get RPCs against them.
+func isReconcilableKBRef(ref string) (kind, id string, ok bool) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", "", false
 	}
-	if len(gone) == 0 {
-		return 0
+	kind, id, hasSlash := strings.Cut(ref, "/")
+	if !hasSlash || kind == "" || id == "" {
+		return "", "", false
 	}
-	return c.forget(func(ref string) bool { return gone[ref] })
+	switch kind {
+	case "chats":
+		if strings.HasPrefix(id, convsrc.Prefix) {
+			return "", "", false
+		}
+		return kind, id, true
+	case "docs", "meetings", "events", "recordings", "people", "projects":
+		return kind, id, true
+	default:
+		return "", "", false
+	}
 }
 
-func (c *Curator) forget(from func(ref string) bool) (removed int) {
+// reconcile forgets every KB entity the curator derived data from that the knowledge base no longer has
+// (locked-store convenience wrapper).
+func (c *Curator) reconcile(ctx context.Context) int {
+	removed, _, _ := c.reconcileExec(ctx, false)
+	return removed
+}
+
+// reconcileExec deduplicates Done refs via checked, filters non-KB prefixes, checks existence with 4-way
+// controlled concurrency WITHOUT holding c.St.Lock() (when lockStore is true), strictly distinguishes
+// kbsrc.ErrNotFound from transient errors (never deleting memory on transient errors), and invokes c.forget
+// once over the collected gone set using streaming RewriteEvents.
+func (c *Curator) reconcileExec(ctx context.Context, lockStore bool) (removed, transientErrs int, err error) {
+	if c.Src == nil {
+		return 0, 0, nil
+	}
+	type kbTarget struct {
+		ref  string
+		kind string
+		id   string
+	}
+	if lockStore {
+		c.St.Lock()
+	}
+	releaseDone, derr := c.St.AcquireDone()
+	if derr != nil {
+		if lockStore {
+			c.St.Unlock()
+		}
+		return 0, 0, derr
+	}
+	checked := map[string]bool{}
+	var targets []kbTarget
+	rangeErr := c.St.RangeDone(func(d *store.Done) error {
+		if d == nil || d.Chat == "" || checked[d.Chat] {
+			return nil
+		}
+		checked[d.Chat] = true
+		if kind, id, ok := isReconcilableKBRef(d.Chat); ok {
+			targets = append(targets, kbTarget{ref: d.Chat, kind: kind, id: id})
+		}
+		return nil
+	})
+	releaseDone()
+	if lockStore {
+		c.St.Unlock()
+	}
+	if rangeErr != nil {
+		return 0, 0, rangeErr
+	}
+	if len(targets) == 0 {
+		return 0, 0, nil
+	}
+	sort.Slice(targets, func(i, j int) bool { return targets[i].ref < targets[j].ref })
+
+	var mu sync.Mutex
+	gone := map[string]bool{}
+	loggedErrs := 0
+	parallel(ctx, reconcileWorkers, len(targets), func(i int) {
+		if ctx.Err() != nil {
+			return
+		}
+		t := targets[i]
+		_, gerr := c.Src.Get(ctx, t.kind, t.id)
+		if gerr == nil {
+			return
+		}
+		if errors.Is(gerr, kbsrc.ErrNotFound) {
+			mu.Lock()
+			gone[t.ref] = true
+			mu.Unlock()
+			return
+		}
+		// Transient timeout / network / RPC error: NEVER treat as deleted.
+		if ctx.Err() != nil {
+			return
+		}
+		mu.Lock()
+		transientErrs++
+		if loggedErrs < 20 {
+			loggedErrs++
+			c.logf("reconcile: transient error checking %s (kept safely): %v", t.ref, gerr)
+		}
+		mu.Unlock()
+	})
+	if ctx.Err() != nil {
+		return 0, transientErrs, ctx.Err()
+	}
+	if transientErrs > 20 {
+		c.logf("reconcile: %d total transient kb.get errors (all kept safely)", transientErrs)
+	}
+	if len(gone) == 0 {
+		return 0, transientErrs, nil
+	}
+
+	if lockStore {
+		c.St.Lock()
+		defer c.St.Unlock()
+	}
+	releaseDone, derr = c.St.AcquireDone()
+	if derr != nil {
+		return 0, transientErrs, derr
+	}
+	defer releaseDone()
+	c.St.BeginEventBatch()
+	defer func() { _ = c.St.EndEventBatch() }()
+	removed, ferr := c.forget(func(ref string) bool { return gone[ref] })
+	if ferr != nil {
+		return removed, transientErrs, ferr
+	}
+	return removed, transientErrs, nil
+}
+
+func (c *Curator) forget(from func(ref string) bool) (removed int, err error) {
+	removed, _, err = c.forgetWithStatus(from)
+	return removed, err
+}
+
+func (c *Curator) forgetWithStatus(from func(ref string) bool) (removed int, stateChanged bool, err error) {
 	keepEv := func(ev []store.Evidence) []store.Evidence {
 		return slices.DeleteFunc(ev, func(e store.Evidence) bool { return from(e.Chat) })
 	}
+	hasEvMatch := func(ev []store.Evidence) bool {
+		for _, e := range ev {
+			if from(e.Chat) {
+				return true
+			}
+		}
+		return false
+	}
 	// gone is the text derived from the forgotten sources that this removes; reports that quote it lose the lines.
 	var gone []string
-	for id, it := range c.St.S.Items {
-		n := len(it.Evidence)
-		it.Evidence = keepEv(it.Evidence)
-		removed += n - len(it.Evidence)
-		if len(it.Evidence) == 0 {
-			gone = append(gone, it.Claim)
-			delete(c.St.S.Items, id)
-		} else if len(it.Evidence) != n {
-			it.Sources = sources(it.Evidence)
+	itemsHit := false
+	for _, it := range c.St.S.Items {
+		if it != nil && hasEvMatch(it.Evidence) {
+			itemsHit = true
+			break
+		}
+	}
+	if itemsHit {
+		items := c.St.MutateItems()
+		for id, it := range items {
+			n := len(it.Evidence)
+			it.Evidence = keepEv(it.Evidence)
+			removed += n - len(it.Evidence)
+			if len(it.Evidence) == 0 {
+				gone = append(gone, it.Claim)
+				delete(items, id)
+				stateChanged = true
+			} else if len(it.Evidence) != n {
+				it.Sources = sources(it.Evidence)
+				stateChanged = true
+			}
 		}
 	}
 	// A judgement is the owner's own words about how they chose: it goes with its source, and the patterns and traits
@@ -1105,19 +1495,31 @@ func (c *Curator) forget(from func(ref string) bool) (removed int) {
 			gone = append(gone, j.Claim, j.Choice, j.Why)
 			delete(c.St.S.Judgements, id)
 			removed++
+			stateChanged = true
 		}
 	}
 	for id, r := range c.St.S.Rules {
 		n := len(r.Evidence)
 		r.Evidence = keepEv(r.Evidence)
-		removed += n - len(r.Evidence)
+		if len(r.Evidence) != n {
+			removed += n - len(r.Evidence)
+			stateChanged = true
+		}
 		if len(r.Evidence) == 0 && !r.Edited {
 			gone = append(gone, r.Text)
 			delete(c.St.S.Rules, id)
+			stateChanged = true
 		}
 	}
-	n, texts := c.forgetEntries(from)
+	legacyBefore := bytes.Clone(c.St.S.LegacyMemory)
+	n, texts, droppedQuoteRefs, droppedEntryIDs := c.forgetEntriesWithDropped(from)
 	removed += n
+	if n > 0 || !bytes.Equal(legacyBefore, c.St.S.LegacyMemory) {
+		stateChanged = true
+	}
+	if serr := scrubPeriodicSidecarsForForget(c.stateDir(), from, droppedEntryIDs); serr != nil {
+		c.logf("curate: scrub periodic sidecars on forget: %v", serr)
+	}
 	gone = append(gone, texts...)
 	for k, d := range c.St.S.Digests {
 		if from(d.Chat) {
@@ -1126,28 +1528,48 @@ func (c *Curator) forget(from func(ref string) bool) (removed int) {
 			}
 			delete(c.St.S.Digests, k)
 			removed++
+			stateChanged = true
 		}
 	}
 	// A rejection is keyed by the call it came from, so it goes with that call's ledger entry; its claim is the
-	// model's reading of the source.
+	// model's reading of the source; the Done lookup goes through the byte-offset index.
+	rejBefore := len(c.St.S.Rejections)
 	c.St.S.Rejections = slices.DeleteFunc(c.St.S.Rejections, func(r store.Rejection) bool {
-		d := c.St.S.Done[r.Key]
-		if d == nil || !from(d.Chat) {
+		d, ok, derr := c.St.DoneGet(r.Key)
+		if derr != nil || !ok || d == nil || !from(d.Chat) {
 			return false
 		}
 		gone = append(gone, r.Claim)
 		removed++
 		return true
 	})
-	for k, d := range c.St.S.Done {
-		if from(d.Chat) {
-			_ = os.Remove(filepath.Join(c.St.Dir, "raw", filepath.Base(d.Raw)))
-			delete(c.St.S.Done, k)
+	if len(c.St.S.Rejections) != rejBefore {
+		stateChanged = true
+	}
+	// Hot Done records are removed from done-index.jsonl by an atomic line rewrite
+	// (ScrubDoneByChat); archive monthly gz segments are scrubbed later by
+	// ScrubColdArchivesWithQuotes, which also adds their keys to droppedDoneKeys and
+	// removes their raw files.
+	droppedDoneKeys := map[string]bool{}
+	droppedDone, _, serr := c.St.ScrubDoneByChat(from)
+	if serr != nil {
+		return removed, stateChanged, serr
+	}
+	for _, d := range droppedDone {
+		if d != nil && d.Key != "" {
+			droppedDoneKeys[d.Key] = true
 		}
+		if c.St.Dir != "" && d != nil && d.Raw != "" {
+			_ = os.Remove(filepath.Join(c.St.Dir, "raw", filepath.Base(d.Raw)))
+		}
+	}
+	if len(droppedDone) > 0 {
+		stateChanged = true
 	}
 	for k := range c.St.S.Triage {
 		if from(k) {
 			delete(c.St.S.Triage, k)
+			stateChanged = true
 		}
 	}
 	// The units a day admitted are kept across reruns (recordAdmitted): a forgotten source's leave with it.
@@ -1158,24 +1580,135 @@ func (c *Curator) forget(from func(ref string) bool) (removed int) {
 			} else {
 				c.St.S.Admitted[day] = kept
 			}
+			stateChanged = true
 		}
 	}
-	if g := c.St.S.Graph; g != nil {
-		for id, a := range g.Assertions {
-			n := len(a.Evidence)
-			a.Evidence = keepEv(a.Evidence)
-			if n > 0 && len(a.Evidence) == 0 && a.Source == "extract" {
-				delete(g.Assertions, id)
-				removed++
+	// Scrub forgotten units from in-progress reread markers, partial-refusal backups,
+	// and authoritative-read epoch tokens so forgotten sources never linger in state.json
+	// or get restored on a resumed partial refusal.
+	if len(c.St.S.ClaimsReread) > 0 {
+		for rk, toks := range c.St.S.ClaimsReread {
+			kept := slices.DeleteFunc(slices.Clone(toks), func(tok string) bool {
+				u, _, ok := splitClaimRereadToken(tok)
+				return ok && from(u)
+			})
+			if len(kept) != len(toks) {
+				stateChanged = true
+				if len(kept) == 0 {
+					delete(c.St.S.ClaimsReread, rk)
+				} else {
+					c.St.S.ClaimsReread[rk] = kept
+				}
 			}
 		}
-		for _, n := range g.Nodes {
-			n.Refs = slices.DeleteFunc(n.Refs, from)
-			n.Aliases = slices.DeleteFunc(n.Aliases, func(a store.Alias) bool { return a.Evidence != nil && from(a.Evidence.Chat) })
+		if len(c.St.S.ClaimsReread) == 0 {
+			c.St.S.ClaimsReread = nil
+		}
+	}
+	if len(c.St.S.ClaimsRereadBackups) > 0 {
+		for rk, byTok := range c.St.S.ClaimsRereadBackups {
+			for tok, byID := range byTok {
+				if u, _, ok := splitClaimRereadToken(tok); ok && from(u) {
+					delete(byTok, tok)
+					stateChanged = true
+					continue
+				}
+				for id, cl := range byID {
+					if cl == nil {
+						delete(byID, id)
+						stateChanged = true
+						continue
+					}
+					if forgetClaimsUnits(cl, from) {
+						stateChanged = true
+						if len(cl.G) == 0 && !cl.Rejected() {
+							delete(byID, id)
+						}
+					}
+				}
+				if len(byID) == 0 {
+					delete(byTok, tok)
+					stateChanged = true
+				}
+			}
+			if len(byTok) == 0 {
+				delete(c.St.S.ClaimsRereadBackups, rk)
+			}
+		}
+		if len(c.St.S.ClaimsRereadBackups) == 0 {
+			c.St.S.ClaimsRereadBackups = nil
+		}
+	}
+	if len(c.St.S.AuthoritativeReadEpochs) > 0 {
+		for tok := range c.St.S.AuthoritativeReadEpochs {
+			if u, _, ok := splitClaimRereadToken(tok); ok && from(u) {
+				delete(c.St.S.AuthoritativeReadEpochs, tok)
+				stateChanged = true
+			}
+		}
+		if len(c.St.S.AuthoritativeReadEpochs) == 0 {
+			c.St.S.AuthoritativeReadEpochs = nil
+		}
+	}
+	c.forgetMu.Lock()
+	if len(c.authReadEpoch) > 0 {
+		for tok := range c.authReadEpoch {
+			if u, _, ok := splitClaimRereadToken(tok); ok && from(u) {
+				delete(c.authReadEpoch, tok)
+			}
+		}
+		if len(c.authReadEpoch) == 0 {
+			c.authReadEpoch = nil
+		}
+	}
+	c.forgetMu.Unlock()
+	if g := c.St.S.Graph; g != nil {
+		graphHit := false
+		for _, a := range g.Assertions {
+			if a != nil && hasEvMatch(a.Evidence) {
+				graphHit = true
+				break
+			}
+		}
+		if !graphHit {
+			for _, nd := range g.Nodes {
+				if nd == nil {
+					continue
+				}
+				if slices.ContainsFunc(nd.Refs, from) ||
+					slices.ContainsFunc(nd.Aliases, func(a store.Alias) bool { return a.Evidence != nil && from(a.Evidence.Chat) }) {
+					graphHit = true
+					break
+				}
+			}
+		}
+		if graphHit {
+			mg := c.St.MutateGraph()
+			for id, a := range mg.Assertions {
+				n := len(a.Evidence)
+				a.Evidence = keepEv(a.Evidence)
+				if len(a.Evidence) != n {
+					stateChanged = true
+				}
+				if n > 0 && len(a.Evidence) == 0 && a.Source == "extract" {
+					delete(mg.Assertions, id)
+					removed++
+					stateChanged = true
+				}
+			}
+			for _, nd := range mg.Nodes {
+				beforeRefs, beforeAl := len(nd.Refs), len(nd.Aliases)
+				nd.Refs = slices.DeleteFunc(nd.Refs, from)
+				nd.Aliases = slices.DeleteFunc(nd.Aliases, func(a store.Alias) bool { return a.Evidence != nil && from(a.Evidence.Chat) })
+				if len(nd.Refs) != beforeRefs || len(nd.Aliases) != beforeAl {
+					stateChanged = true
+				}
+			}
 		}
 	}
 	// The attribution checks quote the source's lines; the intersection list counted its dealings. A contact the
 	// user added or removed by hand stays with its choice, without the counts.
+	chkBefore := len(c.St.S.SpeakerChecks)
 	c.St.S.SpeakerChecks = slices.DeleteFunc(c.St.S.SpeakerChecks, func(chk entry.SpeakerCheck) bool {
 		if from(chk.Ref) {
 			removed++
@@ -1183,24 +1716,56 @@ func (c *Curator) forget(from func(ref string) bool) (removed int) {
 		}
 		return false
 	})
-	for who, ct := range c.St.S.Contacts {
-		if !from("people/" + speaker.PersonID(who)) {
+	if len(c.St.S.SpeakerChecks) != chkBefore {
+		stateChanged = true
+	}
+	contactsHit := false
+	for who := range c.St.S.Contacts {
+		if from("people/" + speaker.PersonID(who)) {
+			contactsHit = true
+			break
+		}
+	}
+	if contactsHit {
+		contacts := c.St.MutateContacts()
+		for who, ct := range contacts {
+			if !from("people/" + speaker.PersonID(who)) {
+				continue
+			}
+			if ct.Manual == "" {
+				delete(contacts, who)
+			} else {
+				ct.Ties, ct.Score = map[string]int{}, 0
+			}
+			removed++
+			stateChanged = true
+		}
+	}
+	propsHit := false
+	for _, p := range c.St.S.Proposals {
+		if p == nil {
 			continue
 		}
-		if ct.Manual == "" {
-			delete(c.St.S.Contacts, who)
-		} else {
-			ct.Ties, ct.Score = map[string]int{}, 0
+		if ((p.Status == "pending" || p.Status == "later" || p.Status == "blocked") && from(p.Target)) || hasEvMatch(p.Evidence) {
+			propsHit = true
+			break
 		}
-		removed++
 	}
-	for _, p := range c.St.S.Proposals {
-		if (p.Status == "pending" || p.Status == "later" || p.Status == "blocked") && from(p.Target) {
-			p.Status, p.Decided = "expired", c.today()
+	if propsHit {
+		for _, p := range c.St.MutateProposals() {
+			if (p.Status == "pending" || p.Status == "later" || p.Status == "blocked") && from(p.Target) {
+				p.Status, p.Decided = "expired", c.today()
+				stateChanged = true
+			}
+			before := len(p.Evidence)
+			p.Evidence = keepEv(p.Evidence)
+			if len(p.Evidence) != before {
+				stateChanged = true
+			}
 		}
-		p.Evidence = keepEv(p.Evidence)
 	}
 	for _, r := range c.St.S.Runs {
+		before := len(r.Refusals)
 		r.Refusals = slices.DeleteFunc(r.Refusals, func(x store.Refusal) bool {
 			if from(x.Unit) {
 				gone = append(gone, x.Unit) // its report line names the unit by its ref
@@ -1208,11 +1773,47 @@ func (c *Curator) forget(from func(ref string) bool) (removed int) {
 			}
 			return false
 		})
+		if len(r.Refusals) != before {
+			stateChanged = true
+		}
+	}
+	if c.St.Dir != "" && !c.St.NoEvents {
+		scrubLegacy := func(raw []byte) []byte {
+			wrapped := forgetLegacyMemory(marshalBackupObject(map[string]json.RawMessage{"memory": raw}), from)
+			if top, ok := backupObject(wrapped); ok && len(top["memory"]) > 0 {
+				return top["memory"]
+			}
+			return raw
+		}
+		if coldRemoved, extraGone, cerr := c.St.ScrubColdArchivesWithQuotes(from, droppedDoneKeys, gone, scrubLegacy, droppedQuoteRefs); cerr != nil {
+			c.logf("cold archive scrub: %v", cerr)
+		} else {
+			removed += coldRemoved
+			gone = append(gone, extraGone...)
+		}
+		if len(droppedDoneKeys) > 0 && len(c.St.S.Rejections) > 0 {
+			before := len(c.St.S.Rejections)
+			c.St.S.Rejections = slices.DeleteFunc(c.St.S.Rejections, func(r store.Rejection) bool {
+				if droppedDoneKeys[r.Key] {
+					gone = append(gone, r.Claim)
+					removed++
+					return true
+				}
+				return false
+			})
+			if len(c.St.S.Rejections) != before {
+				stateChanged = true
+			}
+		}
 	}
 	for _, r := range c.St.S.Runs {
-		r.Report = scrubReport(r.Report, gone)
+		updated := scrubReport(r.Report, gone)
+		if updated != r.Report {
+			r.Report = updated
+			stateChanged = true
+		}
 	}
-	return removed
+	return removed, stateChanged, nil
 }
 
 // forgottenNote ends a report that lost lines to a forgotten source.
@@ -1272,10 +1873,10 @@ func kbWords(lang string) kbLine {
 
 // worldSources counts an entry's independent sources: distinct units, one unit however often it is cited, and units
 // carrying the same words (a cross-post, a forward) as one.
-func worldSources(ev []entry.Evidence) int {
+func worldSources(s *store.State, ev []entry.Evidence) int {
 	var se []store.Evidence
 	for _, e := range ev {
-		se = append(se, store.Evidence{Chat: e.Ref, Quote: e.Quote})
+		se = append(se, store.Evidence{Chat: e.Ref, Quote: s.QuoteOf(e)})
 	}
 	return sources(se)
 }
@@ -1300,10 +1901,14 @@ func worldTarget(e *entry.Entry, k *known) string {
 
 // proposeWorld proposes writing the week's ⑤ facts to their people and projects.
 func (c *Curator) proposeWorld(ctx context.Context, days []string, run *store.Run) {
+	c.proposeWorldWithKnown(days, nil, func() *known { return c.knownEntities(ctx) }, run)
+}
+
+// proposeWorldWithKnown proposes writing the week's ⑤ facts using pre-fetched known entities (zero RPCs when k != nil).
+func (c *Curator) proposeWorldWithKnown(days []string, k *known, loadKnown func() *known, run *store.Run) {
 	if !entry.On(c.St.S.Switches, entry.K7WorldFacts) || len(days) == 0 {
 		return
 	}
-	var k *known
 	n := 0
 	for _, e := range EntriesOf(c.St.S, entry.World, nil) {
 		if n >= PinsPerWeek {
@@ -1314,7 +1919,7 @@ func (c *Curator) proposeWorld(ctx context.Context, days []string, run *store.Ru
 		}
 		var quoted *entry.Evidence
 		for i := range e.Evidence {
-			if strings.TrimSpace(e.Evidence[i].Quote) != "" {
+			if strings.TrimSpace(c.St.S.QuoteOf(e.Evidence[i])) != "" {
 				quoted = &e.Evidence[i]
 				break
 			}
@@ -1322,14 +1927,20 @@ func (c *Curator) proposeWorld(ctx context.Context, days []string, run *store.Ru
 		if quoted == nil {
 			continue // no original words: nothing to write
 		}
+		if k == nil && loadKnown != nil {
+			k = loadKnown()
+		}
 		if k == nil {
-			k = c.knownEntities(ctx)
+			continue
 		}
 		target := worldTarget(e, k)
 		if target == "" {
 			continue
 		}
-		e.SingleSource = worldSources(e.Evidence) < 2
+		if ss := worldSources(c.St.S, e.Evidence) < 2; e.SingleSource != ss {
+			e = c.mutateEntryPtr(e)
+			e.SingleSource = ss
+		}
 		text := e.Shown()
 		w := kbWords(c.language())
 		mark := fmt.Sprintf("%s %s #%d", refName(quoted.Ref), quoted.Day, quoted.N)
@@ -1340,9 +1951,9 @@ func (c *Curator) proposeWorld(ctx context.Context, days []string, run *store.Ru
 		line := "- " + w.Fact + text + w.Open + mark + w.Close
 		var ev []store.Evidence
 		for _, x := range e.Evidence {
-			ev = append(ev, store.Evidence{Chat: x.Ref, Day: x.Day, N: x.N, Speaker: x.Speaker, Role: x.Role, Quote: x.Quote})
+			ev = append(ev, store.Evidence{Chat: x.Ref, Day: x.Day, N: x.N, Speaker: x.Speaker, Role: x.Role, Quote: c.St.S.QuoteOf(x)})
 		}
-		detail := fmt.Sprintf("写进「%s」：%d 个独立来源", target, worldSources(e.Evidence))
+		detail := fmt.Sprintf("写进「%s」：%d 个独立来源", target, worldSources(c.St.S, e.Evidence))
 		if e.SingleSource {
 			detail = fmt.Sprintf("写进「%s」：目前只有一个来源，标「%s」，有第二个来源后去掉", target, singleSourceMark)
 		}
@@ -1396,22 +2007,63 @@ func CommitmentsDue(s *store.State, today string) (due, overdue []*entry.Entry) 
 // markCommitments flags past-due commitments with no sign of being done as possibly overdue, and takes the flag off
 // one that has since been done or moved; the status is left as it is. It returns how many are due soon and overdue.
 func (c *Curator) markCommitments(today string, run *store.Run) (due, overdue int) {
+	if c.St != nil && c.St.HasColdTier() && !c.St.ColdLoaded() {
+		coldCommitIDs := map[string]bool{}
+		_ = c.St.S.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, false, func(batch []*entry.Entry) error {
+			for _, e := range batch {
+				if e == nil {
+					continue
+				}
+				if (e.Commitment != nil && e.Live() && e.Commitment.Done == "" && e.Commitment.Due != "") ||
+					slices.Contains(e.Flags, PossiblyOverdue) {
+					coldCommitIDs[e.ID] = true
+				}
+			}
+			return nil
+		})
+		if len(coldCommitIDs) > 0 {
+			_, _ = c.St.FaultInBatch(coldCommitIDs)
+		}
+	}
 	d, o := CommitmentsDue(c.St.S, today)
 	late := map[string]bool{}
 	now := c.now().UTC().Format(time.RFC3339)
 	for _, e := range o {
 		late[e.ID] = true
 		if !slices.Contains(e.Flags, PossiblyOverdue) {
+			e = c.mutateEntryPtr(e)
 			e.Flags = append(e.Flags, PossiblyOverdue)
 			e.Updated = now
-			c.event(entry.Event{At: now, Run: run.ID, Kind: entry.EvStatus, Entry: e.ID, From: string(e.Status), To: string(e.Status), Detail: PossiblyOverdue})
+			c.event(entry.Event{
+				V:      entry.EventVersionV2,
+				At:     now,
+				Run:    run.ID,
+				Kind:   entry.EvStatus,
+				Entry:  e.ID,
+				From:   string(e.Status),
+				To:     string(e.Status),
+				Detail: PossiblyOverdue,
+				Patch:  entry.MarshalPatch(&entry.EventPatch{FlagsAdd: []string{PossiblyOverdue}}),
+			})
 		}
 	}
-	for _, e := range c.St.S.Entries {
+	for _, id := range sortedKeys(c.St.S.Entries) {
+		e := c.St.S.Entries[id]
 		if !late[e.ID] && slices.Contains(e.Flags, PossiblyOverdue) {
-			e.Flags = slices.DeleteFunc(e.Flags, func(f string) bool { return f == PossiblyOverdue })
+			e = c.mutateEntry(id)
+			e.Flags = deleteFuncNil(e.Flags, func(f string) bool { return f == PossiblyOverdue })
 			e.Updated = now
-			c.event(entry.Event{At: now, Run: run.ID, Kind: entry.EvStatus, Entry: e.ID, From: string(e.Status), To: string(e.Status), Detail: "not_overdue"})
+			c.event(entry.Event{
+				V:      entry.EventVersionV2,
+				At:     now,
+				Run:    run.ID,
+				Kind:   entry.EvStatus,
+				Entry:  e.ID,
+				From:   string(e.Status),
+				To:     string(e.Status),
+				Detail: "not_overdue",
+				Patch:  entry.MarshalPatch(&entry.EventPatch{FlagsDel: []string{PossiblyOverdue}}),
+			})
 		}
 	}
 	run.Counts["commitments_due_soon"] = len(d)
@@ -1419,7 +2071,7 @@ func (c *Curator) markCommitments(today string, run *store.Run) (due, overdue in
 	return len(d), len(o)
 }
 
-// ---- v0.5 Tier 1 auto-apply circuit breaker & Tier 2 high-leverage confirmations (design §3.2) --------------------
+// ---- v0.5 Tier 1 auto-apply circuit breaker & Tier 2 high-leverage confirmations --------------------
 
 const (
 	autoApplyBreakerPrefix      = "auto_apply.breaker."
@@ -1608,8 +2260,8 @@ func (c *Curator) proposeLedgerAction(rp ledger.RuleProposal, e *entry.Entry) st
 	if e != nil {
 		eid = e.ID
 		for _, x := range e.Evidence {
-			if strings.TrimSpace(x.Quote) != "" && len(ev) < 3 {
-				ev = append(ev, store.Evidence{Chat: x.Ref, Day: x.Day, N: x.N, Role: x.Role, Quote: x.Quote})
+			if q := c.St.S.QuoteOf(x); strings.TrimSpace(q) != "" && len(ev) < 3 {
+				ev = append(ev, store.Evidence{Chat: x.Ref, Day: x.Day, N: x.N, Role: x.Role, Quote: q})
 			}
 		}
 	}
@@ -1748,6 +2400,13 @@ func (c *Curator) applyHighLeverage(p *store.Proposal, ch Change, run string, du
 	case "portrait_fact":
 		if ch.EntryID != "" {
 			if e := c.St.S.Entries[ch.EntryID]; e != nil && !e.Deleted {
+				e = c.mutateEntry(ch.EntryID)
+				hadPrior := e.Claims != nil || len(e.Evidence) > 0 || e.Count > 0
+				var claimsBase *entry.Claims
+				var claimsSkip bool
+				if hadPrior {
+					claimsBase, _, claimsSkip = prepareHostClaimsForMutation(e, c.claimsReread)
+				}
 				if ch.TargetText != "" && e.User == nil {
 					e.User = &entry.UserEdit{Text: ch.TargetText, At: now}
 				}
@@ -1757,21 +2416,27 @@ func (c *Curator) applyHighLeverage(p *store.Proposal, ch Change, run string, du
 				if e.Clock == "" || e.Clock == entry.ClockEphemeral {
 					e.Clock = entry.ClockDeclaration
 				}
+				proposalUnit := "proposal/" + p.ID
+				addedEv := false
 				if len(e.Evidence) == 0 {
 					e.Evidence = append(e.Evidence, entry.Evidence{
 						Source:    "seed",
-						Ref:       "proposal/" + p.ID,
+						Ref:       proposalUnit,
 						Day:       today,
 						Who:       entry.WhoSelf,
 						Role:      voice.RoleUser,
 						Quote:     e.Shown(),
 						Authority: entry.AuthUserConfirmedSeed,
 					})
+					addedEv = true
 				}
 				e.Verdicts = append(e.Verdicts, entry.Verdict{Mark: "right", At: now, By: "user", Note: "proposal:" + p.ID})
 				recountOwn(e)
+				if addedEv {
+					updateEntryClaimsAfterProposalEvidence(e, proposalUnit, claimsBase, hadPrior, claimsSkip)
+				}
 				e.Updated = now
-				c.commit(entry.EvUser, e, p.ID, "portrait_fact confirmed", run)
+				c.commitFullAt(entry.EvUser, e, p.ID, "portrait_fact confirmed", run, now)
 			}
 		}
 		if ch.RuleID != "" {
@@ -1799,6 +2464,13 @@ func (c *Curator) applyHighLeverage(p *store.Proposal, ch Change, run string, du
 		}
 		if ch.EntryID != "" {
 			if e := c.St.S.Entries[ch.EntryID]; e != nil && !e.Deleted {
+				e = c.mutateEntry(ch.EntryID)
+				hadPrior := e.Claims != nil || len(e.Evidence) > 0 || e.Count > 0
+				var claimsBase *entry.Claims
+				var claimsSkip bool
+				if hadPrior {
+					claimsBase, _, claimsSkip = prepareHostClaimsForMutation(e, c.claimsReread)
+				}
 				if ch.TargetText != "" && e.User == nil {
 					e.User = &entry.UserEdit{Text: ch.TargetText, At: now}
 				}
@@ -1810,21 +2482,27 @@ func (c *Curator) applyHighLeverage(p *store.Proposal, ch Change, run string, du
 					e.GuardrailExempt = true
 					e.Flags = appendFlag(e.Flags, entry.FlagGuardrailExempt)
 				}
+				proposalUnit := "proposal/" + p.ID
+				addedEv := false
 				if len(e.Evidence) == 0 {
 					e.Evidence = append(e.Evidence, entry.Evidence{
 						Source:    "seed",
-						Ref:       "proposal/" + p.ID,
+						Ref:       proposalUnit,
 						Day:       today,
 						Who:       entry.WhoSelf,
 						Role:      voice.RoleUser,
 						Quote:     e.Shown(),
 						Authority: entry.AuthUserConfirmedSeed,
 					})
+					addedEv = true
 				}
 				e.Verdicts = append(e.Verdicts, entry.Verdict{Mark: "right", At: now, By: "user", Note: "proposal:" + p.ID})
 				recountOwn(e)
+				if addedEv {
+					updateEntryClaimsAfterProposalEvidence(e, proposalUnit, claimsBase, hadPrior, claimsSkip)
+				}
 				e.Updated = now
-				c.commit(entry.EvUser, e, p.ID, "guardrail confirmed", run)
+				c.commitFullAt(entry.EvUser, e, p.ID, "guardrail confirmed", run, now)
 			}
 		}
 	case "rule_promote_hard":
@@ -1839,6 +2517,7 @@ func (c *Curator) applyHighLeverage(p *store.Proposal, ch Change, run string, du
 		}
 		if ch.EntryID != "" {
 			if e := c.St.S.Entries[ch.EntryID]; e != nil && !e.Deleted {
+				e = c.mutateEntry(ch.EntryID)
 				e.Status = entry.Stable
 				e.StatusAt = today
 				e.Pinned = true
@@ -1850,7 +2529,7 @@ func (c *Curator) applyHighLeverage(p *store.Proposal, ch Change, run string, du
 				e.Verdicts = append(e.Verdicts, entry.Verdict{Mark: "right", At: now, By: "user", Note: "proposal:" + p.ID})
 				recountOwn(e)
 				e.Updated = now
-				c.commit(entry.EvUser, e, p.ID, "rule promoted hard", run)
+				c.commitFullAt(entry.EvUser, e, p.ID, "rule promoted hard", run, now)
 			}
 		}
 	case "rule_reconcile":
@@ -1886,10 +2565,11 @@ func (c *Curator) rejectHighLeverage(p *store.Proposal) {
 	now := c.stamp()
 	if ch.EntryID != "" {
 		if e := c.St.S.Entries[ch.EntryID]; e != nil && !e.Deleted && e.Status == entry.Candidate && !entry.IsTrueUserOwned(e) {
+			e = c.mutateEntry(ch.EntryID)
 			e.Status = entry.Retired
 			e.StatusAt = today
 			e.Updated = now
-			c.commit(entry.EvUser, e, p.ID, "hypothesis rejected", "manual")
+			c.commitFullAt(entry.EvUser, e, p.ID, "hypothesis rejected", "manual", now)
 		}
 	}
 	if ch.RuleID != "" {

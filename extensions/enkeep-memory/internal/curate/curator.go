@@ -13,6 +13,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -28,6 +30,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
+	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
@@ -56,14 +59,221 @@ type Curator struct {
 	ProfileInput profile.InputProvider
 	// Workers > 1: the daily pass makes up to this many model calls at once (curate/prefetch.go); 0 or 1: one at a time.
 	Workers int
+	// prefetchOpts overrides windowSize/probe in package-internal bounded-window tests;
+	// always zero-valued in production (written only by tests; default K = 3*W with internal watermark probe).
+	prefetchOpts prefetchOpts
 	// Hub is the hub beyond the knowledge base (agents, cards, to-dos, memory, the exits' readback); nil: none.
 	Hub hubapi.Hub
 	// ledger caches the ledger's by=user quotes for ledgerFresh (relays.go); made on first use.
 	ledger *ledgerCache
+	// ledgerDigestMemo memoizes the compact ledger digest injected into daily requests, keyed by the
+	// ledger-state.json mtime+size, so the hundreds of digestRequest calls in one daily pass parse the
+	// file at most once per change (0.7.7 build-path CPU fix). Value field: Curator is always used by
+	// pointer and the memo's mutex must not be copied after first use.
+	ledgerDigestMemo ledgerDigestCache
 	// who caches what speaker resolution reads from the knowledge base (curate/speakers.go).
 	who *whoCache
 	// Collect is the sources' ledger (State.Sources, Cursors, ActiveDays); nil: none kept.
 	Collect Collector
+	// PostWeekly supplies S12b (ledger.Map) and S12c (portrait.Refresh) hooks executed inside
+	// RunWeekly's S12_synth_post_weekly stage under weekly-checkpoint.json protection.
+	PostWeekly *PostWeeklyHooks
+	// IsPaused, when set, dynamically reports whether pause_background is active (checked at safe batch/stage
+	// boundaries for graceful checkpointed pause).
+	IsPaused func() bool
+	// WeeklyHook, when set (primarily for tests), is invoked after each stage or batch checkpoint commit;
+	// returning an error aborts RunWeekly cleanly at that boundary without deleting weekly-checkpoint.json.
+	WeeklyHook func(stage string, cp *WeeklyCheckpoint) error
+	// OnLiveDeltaChange, when set, is called after any LiveDelta append or truncation (outside LiveDeltaLog.mu)
+	// so the host app can immediately invalidate memory caches.
+	OnLiveDeltaChange func()
+	// OnLiveDeltaTombstone and OnLiveDeltaRestore, when set, are called while draining LiveDelta under
+	// runMu + c.St.Lock() so the host app synchronizes ledger and portrait lineage tombstones cleanly.
+	OnLiveDeltaTombstone func(ev store.LiveDeltaEvent)
+	OnLiveDeltaRestore   func(ev store.LiveDeltaEvent)
+	// LiveDeltaBeforeTruncateHook, when set (primarily for crash-replay tests), runs strictly after primary
+	// state Save()+Publish() and before LiveDelta.TruncateThrough(drainSeq). Returning a non-nil error aborts
+	// truncation to simulate a process crash between primary persistence and LiveDelta truncation.
+	LiveDeltaBeforeTruncateHook func(drainSeq uint64) error
+	// BetweenCommitPhasesHook runs strictly after Phase 1 Save/Retier+Publish (and live-delta
+	// truncation) and before Phase 2 acquires fastMu, while runMu and St.mu remain held.
+	// For tests only; callers must only set or clear this field when no commit is in flight.
+	BetweenCommitPhasesHook func()
+	// Phase2SaveHook runs inside Phase 2 right before SaveHotStateOnly(); returning a non-nil
+	// error simulates a Phase 2 save failure after Phase 1 has already committed.
+	// For tests only; callers must only set or clear this field when no commit is in flight.
+	Phase2SaveHook func() error
+
+	// runMu strictly serializes primary background write passes (RunDaily, RunWeekly, RunSynth, Forget, Revalidate,
+	// and LiveDelta drain commits) so releasing c.St.Lock() between weekly stages/batches never lets concurrent
+	// primary writers corrupt state or race on weekly-checkpoint.json.
+	// Fast-Path (RunFast) and mark_wrong/restore append to live-delta.jsonl WITHOUT acquiring runMu.
+	runMu sync.Mutex
+	// fastMu serializes concurrent RunFast invocations against each other without ever contending on runMu.
+	fastMu         sync.Mutex
+	forgetMu       sync.Mutex
+	forgetEpoch    uint64
+	forgottenEpoch map[string]uint64
+	authReadEpoch  map[string]uint64
+	hooksMu        sync.RWMutex
+	// cfgMu is a leaf lock protecting concurrent reads and hot-reload updates to Cfg.
+	// Invariants:
+	//   - Never acquire any other lock or invoke external callbacks while holding cfgMu.
+	//   - UpdateConfig callbacks must only assign Config fields (replacing slice fields wholesale,
+	//     never mutating elements in place); side effects (route rebuilds, cache invalidation,
+	//     logging) stay outside cfgMu.
+	//   - Never call Config() while holding cfgMu (sync.RWMutex re-entrant RLock deadlocks if a
+	//     writer is waiting).
+	//   - Cross-package lock order is strictly app.mu -> Curator.cfgMu.
+	// Only Config() and UpdateConfig() may reference cfgMu directly.
+	cfgMu        sync.RWMutex
+	pauseBg      atomic.Bool
+	pauseBgSet   atomic.Bool
+	claimsReread *claimsRereadPass
+	// fastObsSink captures per-sighting ClaimObs on isolated staging Curators during RunFast
+	// so LiveDeltaFastObserve carries strictly this fast sighting's observations rather than
+	// the whole cloned entry's historical groups.
+	fastObsSink map[string][]entry.ClaimObs
+}
+
+// Config returns a shallow value copy of the curator's current configuration under cfgMu.
+// When c is nil, Config returns the zero Config{} (not Defaults()).
+// Callers must not mutate slice elements in place; writers replace slice fields wholesale.
+func (c *Curator) Config() Config {
+	if c == nil {
+		return Config{}
+	}
+	c.cfgMu.RLock()
+	cfg := c.Cfg
+	c.cfgMu.RUnlock()
+	return cfg
+}
+
+// UpdateConfig runs fn with exclusive access to c.Cfg under cfgMu.
+// cfgMu is a leaf lock: fn must only assign Config fields (replacing slice fields wholesale
+// rather than mutating elements in place) and must never call Config(), acquire other locks,
+// or perform side effects.
+func (c *Curator) UpdateConfig(fn func(*Config)) {
+	if c == nil || fn == nil {
+		return
+	}
+	c.cfgMu.Lock()
+	fn(&c.Cfg)
+	c.cfgMu.Unlock()
+}
+
+// SetLiveDeltaHooks installs LiveDelta change/tombstone/restore callbacks safely under hooksMu.
+func (c *Curator) SetLiveDeltaHooks(onChange func(), onTombstone, onRestore func(store.LiveDeltaEvent)) {
+	if c == nil {
+		return
+	}
+	c.hooksMu.Lock()
+	c.OnLiveDeltaChange = onChange
+	c.OnLiveDeltaTombstone = onTombstone
+	c.OnLiveDeltaRestore = onRestore
+	c.hooksMu.Unlock()
+}
+
+func (c *Curator) liveDeltaChangeHook() func() {
+	if c == nil {
+		return nil
+	}
+	c.hooksMu.RLock()
+	fn := c.OnLiveDeltaChange
+	c.hooksMu.RUnlock()
+	return fn
+}
+
+func (c *Curator) liveDeltaTombstoneHook() func(store.LiveDeltaEvent) {
+	if c == nil {
+		return nil
+	}
+	c.hooksMu.RLock()
+	fn := c.OnLiveDeltaTombstone
+	c.hooksMu.RUnlock()
+	return fn
+}
+
+func (c *Curator) liveDeltaRestoreHook() func(store.LiveDeltaEvent) {
+	if c == nil {
+		return nil
+	}
+	c.hooksMu.RLock()
+	fn := c.OnLiveDeltaRestore
+	c.hooksMu.RUnlock()
+	return fn
+}
+
+// CloneForIsolatedRun constructs a fresh Curator sharing read-only dependencies and configuration with c,
+// bound to st (and optional src override), with Live/OnPublish/caches cleared and fresh sync primitives
+// so isolated dry-runs and backup diffs never copy runMu or mutate live state.
+func (c *Curator) CloneForIsolatedRun(st *store.Store, src kbsrc.Source) *Curator {
+	if c == nil {
+		return &Curator{St: st, Src: src}
+	}
+	if src == nil {
+		src = c.Src
+	}
+	cp := &Curator{
+		Cards:        c.Cards,
+		Src:          src,
+		Model:        c.Model,
+		St:           st,
+		Cfg:          c.Config(),
+		Loc:          c.Loc,
+		Lang:         c.Lang,
+		Now:          c.Now,
+		Logf:         c.Logf,
+		Extension:    c.Extension,
+		ProfileInput: c.ProfileInput,
+		Workers:      c.Workers,
+		Hub:          c.Hub,
+		Collect:      c.Collect,
+		PostWeekly:   c.PostWeekly,
+		IsPaused:     c.IsPaused,
+		WeeklyHook:   c.WeeklyHook,
+	}
+	if c.pauseBgSet.Load() {
+		cp.pauseBg.Store(c.pauseBg.Load())
+		cp.pauseBgSet.Store(true)
+	}
+	return cp
+}
+
+// SetPauseBackground atomically updates the pause_background runtime switch so running background passes
+// notice a hot toggle cleanly at the next safe batch/stage boundary.
+func (c *Curator) SetPauseBackground(paused bool) {
+	if c == nil {
+		return
+	}
+	c.pauseBg.Store(paused)
+	c.pauseBgSet.Store(true)
+}
+
+// BackgroundPaused reports whether pause_background is currently enabled.
+func (c *Curator) BackgroundPaused() bool {
+	if c == nil {
+		return false
+	}
+	if c.IsPaused != nil && c.IsPaused() {
+		return true
+	}
+	if c.pauseBgSet.Load() {
+		return c.pauseBg.Load()
+	}
+	return c.Config().PauseBackground
+}
+
+// weeklyWorkers bounds concurrent model calls for weekly parallel stages (mergeClasses, reviewImpact) to [1, 4].
+func (c *Curator) weeklyWorkers() int {
+	w := c.Workers
+	if w < 1 {
+		w = 1
+	}
+	if w > model.LimitConcurrent {
+		w = model.LimitConcurrent
+	}
+	return w
 }
 
 // Kinds of entities the daily pass reads. Every source goes through one pipeline: chats of any source (Lark, mail,
@@ -98,7 +308,7 @@ type Unit struct {
 	// OwnerLast: groups only; how many days before Day the owner last wrote in it, within the lookback (activity_days,
 	// or engaged_days with tiers); 0: not within it.
 	OwnerLast int
-	// v0.5 P0-1 recording revision tracking and speaker epistemic provenance.
+	// Recording revision tracking and speaker epistemic provenance.
 	PrevRev       string                         // previous S11/<id> cursor signature (empty on first read)
 	CurrRev       string                         // current recording version signature (revision|minutes_version|writer_sum|updated)
 	WhoAuthority  map[int]entry.SpeakerAuthority // line number → speaker epistemic authority
@@ -192,8 +402,8 @@ func (c *Curator) now() time.Time {
 }
 
 func (c *Curator) language() string {
-	if c.Cfg.Language != "" {
-		return c.Cfg.Language
+	if lang := c.Config().Language; lang != "" {
+		return lang
 	}
 	if c.Lang != "" {
 		return c.Lang
@@ -219,7 +429,7 @@ func (c *Curator) ownerNames(ctx context.Context) []string {
 			}
 		}
 	}
-	out = append(out, c.Cfg.OwnerAliases...)
+	out = append(out, c.Config().OwnerAliases...)
 	var clean []string
 	for _, n := range out {
 		n = strings.TrimSpace(n)
@@ -235,22 +445,55 @@ func (c *Curator) ownerNames(ctx context.Context) []string {
 // from the start of the day to now, and kb.day says whether the chat had messages that day. Other kinds count only
 // when they changed within the day.
 func (c *Curator) units(ctx context.Context, day string) ([]Unit, error) {
-	return c.unitsWhere(ctx, day, nil)
+	us, _, err := c.unitsWithStats(ctx, day)
+	return us, err
+}
+
+// unitsWithStats is units, also reporting how many single conversations/entities were skipped because
+// the platform explicitly refused reading them (kbsrc.ErrReadRefused).
+func (c *Curator) unitsWithStats(ctx context.Context, day string) ([]Unit, int, error) {
+	return c.unitsWhereForKindsWithStats(ctx, day, nil, nil)
 }
 
 // unitsWhere is units, only those keep (by kind and id) wants read; nil: every one.
 func (c *Curator) unitsWhere(ctx context.Context, day string, keep func(kind, id string) bool) ([]Unit, error) {
+	us, _, err := c.unitsWhereForKindsWithStats(ctx, day, nil, keep)
+	return us, err
+}
+
+// unitsWhereForKinds is unitsWhere restricted to kinds at the source Recent query level (nil: all kinds).
+func (c *Curator) unitsWhereForKinds(ctx context.Context, day string, kinds []string, keep func(kind, id string) bool) ([]Unit, error) {
+	us, _, err := c.unitsWhereForKindsWithStats(ctx, day, kinds, keep)
+	return us, err
+}
+
+// unitsWhereForKindsWithStats reads the day's units for kinds, skipping individual units whose read the
+// platform explicitly refused (kbsrc.ErrReadRefused) with a content-free log line and returning the skip count.
+// Transient network, timeout, offline, and unexpected errors still fail the read.
+func (c *Curator) unitsWhereForKindsWithStats(ctx context.Context, day string, kinds []string, keep func(kind, id string) bool) ([]Unit, int, error) {
 	start, err := time.ParseInLocation("2006-01-02", day, c.loc())
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	// The next local midnight, not start+24h: a day is 23 or 25 hours long when daylight saving time changes.
 	end := start.AddDate(0, 0, 1)
-	entries, err := c.Src.Recent(ctx, start, time.Time{})
+	var entries []wire.KBEntry
+	if len(kinds) > 0 {
+		if kr, ok := c.Src.(interface {
+			RecentForKinds(context.Context, time.Time, time.Time, []string) ([]wire.KBEntry, error)
+		}); ok {
+			entries, err = kr.RecentForKinds(ctx, start, time.Time{}, kinds)
+		} else {
+			entries, err = c.Src.Recent(ctx, start, time.Time{})
+		}
+	} else {
+		entries, err = c.Src.Recent(ctx, start, time.Time{})
+	}
 	if err != nil {
-		return nil, fmt.Errorf("kb.recent: %w", err)
+		return nil, 0, fmt.Errorf("kb.recent: %w", err)
 	}
 	var out []Unit
+	refusedSkipped := 0
 	seenRecs := map[string]bool{}
 	for _, e := range entries {
 		kind := e.Kind
@@ -266,20 +509,41 @@ func (c *Curator) unitsWhere(ctx context.Context, day string, keep func(kind, id
 		}
 		u, ok, err := c.unit(ctx, kind, e, day)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, kbsrc.ErrReadRefused) {
+				refusedSkipped++
+				c.logf("read %s: skipped refused %s/%s (code=%s)", day, kind, e.ID, readRefusedCode(err))
+				continue
+			}
+			return nil, refusedSkipped, err
 		}
 		if ok {
 			out = append(out, u)
 		}
 	}
-	extraRecs, err := c.scanRecordingUnits(ctx, day, keep, seenRecs)
-	if err != nil {
-		return nil, err
+	if keep == nil || keep("recordings", "") {
+		extraRecs, err := c.scanRecordingUnits(ctx, day, keep, seenRecs)
+		if err != nil {
+			return nil, refusedSkipped, err
+		}
+		out = append(out, extraRecs...)
 	}
-	out = append(out, extraRecs...)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Ref < out[j].Ref })
 	c.verifyRelays(ctx, out)
-	return out, nil
+	return out, refusedSkipped, nil
+}
+
+// readRefusedCode returns only a fixed protocol error code (never platform message text, titles,
+// or conversation bodies) for content-free read-refusal skip logs.
+func readRefusedCode(err error) string {
+	var e *ext.Error
+	if errors.As(err, &e) {
+		switch e.Code {
+		case "bad_request", "forbidden", "refused", "conversation_deleted",
+			wire.AssistantErrorCodeNotFound, wire.ErrorCodePermissionDenied:
+			return e.Code
+		}
+	}
+	return "read_refused"
 }
 
 func (c *Curator) unit(ctx context.Context, kind string, e wire.KBEntry, day string) (u Unit, ok bool, err error) {
@@ -317,7 +581,7 @@ func (c *Curator) unit(ctx context.Context, kind string, e wire.KBEntry, day str
 	if kind != "chats" && !srcs.DayKind(kind) {
 		// A document, meeting, or event: render its summary/recent plus structured meta.json fields
 		// (title, at, where, url, projects, signals, note, content) so single-file KB items with empty
-		// d.Summary/d.Recent are never silently dropped (v0.5 P0-2).
+		// d.Summary/d.Recent are never silently dropped.
 		rendered := extractMetaEntityLines(d, c.loc())
 		for i, l := range rendered {
 			u.Lines = append(u.Lines, norm.Line{N: i + 1, Body: l})
@@ -364,12 +628,13 @@ func (c *Curator) unit(ctx context.Context, kind string, e wire.KBEntry, day str
 		return Unit{}, false, nil
 	}
 	if u.Meta.Kind == "group" && !slices.ContainsFunc(u.Lines, func(l norm.Line) bool { return l.Speaker == norm.Me }) {
-		back := c.Cfg.ActivityDays
-		if c.Cfg.Tiers && c.Cfg.EngagedDays > back {
-			back = c.Cfg.EngagedDays
+		cfg := c.Config()
+		back := cfg.ActivityDays
+		if cfg.Tiers && cfg.EngagedDays > back {
+			back = cfg.EngagedDays
 		}
 		u.OwnerLast = c.ownerLast(ctx, e.ID, r.Prev, day, back)
-		u.OwnerRecently = u.OwnerLast > 0 && u.OwnerLast <= c.Cfg.ActivityDays
+		u.OwnerRecently = u.OwnerLast > 0 && u.OwnerLast <= cfg.ActivityDays
 	}
 	return u, true, nil
 }
@@ -403,7 +668,8 @@ func daysBetween(a, b string) int {
 }
 
 func (c *Curator) builder(today string, owner []string) *graph.Builder {
-	reg, problems := graph.NewRegistry(c.Cfg.CustomTypes, c.Cfg.CustomPredicates)
+	cfg := c.Config()
+	reg, problems := graph.NewRegistry(cfg.CustomTypes, cfg.CustomPredicates)
 	for _, p := range problems {
 		c.logf("graph registry: %s", p)
 	}
@@ -417,7 +683,7 @@ func (c *Curator) builder(today string, owner []string) *graph.Builder {
 	if len(c.St.S.Types[entry.World]) == 0 {
 		c.St.S.Types[entry.World] = reg.Seeds()
 	}
-	b := &graph.Builder{G: c.St.S.Graph, Reg: reg, Owner: owner, Today: today}
+	b := &graph.Builder{G: c.St.MutateGraph(), Reg: reg, Owner: owner, Today: today}
 	b.EnsureMe()
 	return b
 }
@@ -462,7 +728,7 @@ func WeekDays(week string) ([]string, error) {
 
 func (c *Curator) today() string { return c.now().In(c.Loc).Format("2006-01-02") }
 
-// isCode says whether a chat is a code review or issue thread (the triage's G1 sources).
+// isCode says whether a chat is a code review or issue thread.
 func isCode(m kbsrc.Meta) bool {
 	return m.Source == "github" || strings.HasPrefix(m.ID, "github-") || strings.HasPrefix(m.ID, "gh-")
 }
@@ -508,7 +774,7 @@ func (c *Curator) isRecordingDirty(id string) bool {
 // scanRecordingUnits scans kb.list("recordings") merged with State.DirtyRecordings and compares each recording's
 // version signature against State.Cursors["S11/<id>"]. Any valid recording with a missing cursor, changed revision
 // signature, or DirtyRecordings flag is admitted under its original StartedAt date (falling back to day), regardless
-// of whether StartedAt falls on day (v0.5 P0-1, covering rewritten historical minutes without waiting for Hub changes).
+// of whether StartedAt falls on day (covering rewritten historical minutes without waiting for Hub changes).
 func (c *Curator) scanRecordingUnits(ctx context.Context, day string, keep func(kind, id string) bool, seenRecs map[string]bool) ([]Unit, error) {
 	if !c.recordingsEnabled() {
 		return nil, nil
@@ -643,7 +909,7 @@ func (c *Curator) recordingUnit(ctx context.Context, e wire.KBEntry, fallbackDay
 }
 
 // RecordingVersionSig parses a recording's meta.json (and minutes.json fallback) into the canonical version
-// signature "revision|minutes_version|writer_sum|updated" plus its integer minutes_version (v0.5 P0-1).
+// signature "revision|minutes_version|writer_sum|updated" plus its integer minutes_version.
 func RecordingVersionSig(d wire.KBDetail) (sig string, minutesVersion int) {
 	var m struct {
 		Revision       int64           `json:"revision"`
@@ -961,7 +1227,7 @@ func renderRecapLines(rec recordingRecapDoc) []string {
 }
 
 // extractMetaEntityLines renders docs, meetings, and events from d.Summary/d.Recent and/or d.Meta JSON fields
-// (title, at, where, url, projects, signals, note, content) with a 12,000-rune safety cap (v0.5 P0-2).
+// (title, at, where, url, projects, signals, note, content) with a 12,000-rune safety cap.
 func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
 	var m struct {
 		Title    string   `json:"title"`

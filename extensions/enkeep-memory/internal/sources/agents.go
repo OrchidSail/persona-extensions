@@ -172,7 +172,7 @@ func initialSessionClass(se hubapi.Session) entry.SessionClass {
 }
 
 // ClassifyAgentSession classifies an S3 agent session using universal, structural signals only
-// (never hardcoded personal workspace or account names; v0.5 §1.3).
+// (never hardcoded personal workspace or account names).
 func ClassifyAgentSession(se hubapi.Session, items []hubapi.Item) entry.SessionClass {
 	if agentScheduledTitleRe.MatchString(strings.TrimSpace(se.Title)) {
 		return entry.SessionScheduled
@@ -463,8 +463,26 @@ func (s *Source) agentDay(ctx context.Context, id, day string) ([]string, error)
 	s.mu.Unlock()
 	var ls []line
 	last := -1
+	prevAt := time.Time{} // the previous item's valid timestamp, for runtimes that omit ts on some records
 	for i, it := range page.items {
-		if it.At.Before(start) || !it.At.Before(end) {
+		at := it.At
+		if at.IsZero() {
+			// A runtime may omit the timestamp on a record (e.g. a cursor-cli reply without ts): do not
+			// silently drop the item. Inherit the previous valid item's timestamp to keep chronological
+			// order; for a leading zero-timestamp item fall back to the session's last activity; drop
+			// only when neither is available.
+			switch {
+			case !prevAt.IsZero():
+				at = prevAt
+			case !se.Updated.IsZero():
+				at = se.Updated
+			default:
+				continue
+			}
+		} else {
+			prevAt = at
+		}
+		if at.Before(start) || !at.Before(end) {
 			continue
 		}
 		if it.Seq > last {
@@ -474,13 +492,15 @@ func (s *Source) agentDay(ctx context.Context, id, day string) ([]string, error)
 			last = it.Fold.To // Fold.Seq is only the range's start: the next page must resume after Fold.To.
 		}
 		byPersona := se.ByPersona && (page.base == 0 && i == 0 || entry.On(s.switches, entry.K20PersonaSession))
-		if t := s.itemLine(it, byPersona); t != "" {
-			ls = append(ls, line{it.At, t})
+		lineItem := it
+		lineItem.At = at // the line's HH:MM prefix uses the resolved timestamp for zero-ts records
+		if t := s.itemLine(lineItem, byPersona); t != "" {
+			ls = append(ls, line{at, t})
 		}
 		// The user's words a task prompt or a relay says it carries: each as a line of its own, kept only when the
 		// day's own lines bear it out (curate's verifyRelays); otherwise dropped, never taken on the relay's word.
-		for _, q := range relayQuotes(it, byPersona) {
-			ls = append(ls, line{it.At, hhmm(it.At, s.Loc) + " " + SpeakerRelayCand + ": " + oneLine(q)})
+		for _, q := range relayQuotes(lineItem, byPersona) {
+			ls = append(ls, line{at, hhmm(at, s.Loc) + " " + SpeakerRelayCand + ": " + oneLine(q)})
 		}
 	}
 	for _, c := range s.dayCards(ctx, day) {
@@ -591,7 +611,7 @@ func relayQuotes(it hubapi.Item, byPersona bool) []string {
 	return nil
 }
 
-// foldText is a stretch of work in one line: calls, tool names and errors (when the hub gives them, H3; otherwise
+// foldText is a stretch of work in one line: calls, tool names and errors (when the hub supplies fold metadata; otherwise
 // said to be unknown, never "0"), the files changed, and the seq range a dig can open.
 func foldText(f *hubapi.Fold) string {
 	if f == nil {

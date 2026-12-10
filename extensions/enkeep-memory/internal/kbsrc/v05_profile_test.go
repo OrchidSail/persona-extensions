@@ -7,9 +7,7 @@ import (
 	"unicode/utf8"
 )
 
-// All fixtures in this file use strictly synthetic placeholders.
-
-// v0.5 §7.2(3)(4): FitProfile preserves explicit [转述 · 来自 <SpeakerName>] attribution even when text or basis
+// FitProfile preserves explicit [转述 · 来自 <SpeakerName>] attribution even when text or basis
 // exceeds ProfileStoredMost (200 runes) and gets truncated, while strictly enforcing the Hub hard protocol limits
 // (<= 8,000 B rendered size, <= 30 items per part, CheckProfile == nil).
 func TestV05FitProfilePreservesReportedTagUnderTruncationAndBounds(t *testing.T) {
@@ -94,7 +92,7 @@ func TestV05FitProfilePreservesReportedTagUnderTruncationAndBounds(t *testing.T)
 		{
 			Part: PartInferences,
 			Item: ProfileItem{
-				Text:    "审批资源时要求给出利用率基线",
+				Text:    "挑选果苗时要求先看根系长度照片",
 				Basis:   "证据 2 条；只来自转述；" + strings.Repeat("非常详细的推理依据文字内容", 20),
 				Sources: []string{"chats/c2/messages/2026-11-21.md"},
 			},

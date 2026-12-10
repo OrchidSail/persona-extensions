@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	exits "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/export"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memguard"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/people"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/recall"
@@ -102,6 +103,12 @@ var readTools = []tool{
 			"to":    map[string]any{"type": "string", "pattern": `^\d{4}-\d{2}-\d{2}$`, "description": "optional window end YYYY-MM-DD for per-contract violation readings"},
 			"query": map[string]any{"type": "string", "description": "optional substring or contract ID filter for violation readings"},
 		}}},
+	{Name: "enkeep_rule_list", Description: "List managed rulebooks configured on the hub, or list active/archived/review-due " +
+		"rules and budget status for one rulebook directly from the hub assistant_entries ledger. Read-only.",
+		InputSchema: ruleListSchema()},
+	{Name: "enkeep_rulebook_render", Description: "Deterministically group, sort, and render a managed rulebook's active " +
+		"rules (and optional archived history) into Markdown along with exact line/byte budget counts and SHA-256 digest. Read-only.",
+		InputSchema: rulebookRenderSchema()},
 }
 
 var writeTools = []tool{
@@ -109,14 +116,18 @@ var writeTools = []tool{
 		"(for example after the model was down or the prompt changed). A write: the hub confirms it on the user's phone " +
 		"unless its rules allow it. Days run one at a time in the background, each at most once per prompt version; days " +
 		"already read with the current prompt are skipped. At most 31 days per call, only days before today. force: true " +
-		"reads the days again even if already read with the current prompt (for a day that lost a unit to a model error, " +
-		"or after a switch changed what is kept); units read before reuse their stored answers, which are checked again " +
-		"without a model call, and only what was not read calls the model. Returns what was queued; enkeep_rerun_status " +
+		"reads the days again even if already read with the current prompt (for a day that lost a unit or split leaf to " +
+		"a model refusal/error, or after a switch changed what is kept); units and split sub-batches read before reuse " +
+		"their stored answers (including stored answers from earlier prompt versions, keeping their original prompt " +
+		"marker), which are checked again without a model call, and only never-answered leaves call the model (omit " +
+		"force to re-extract an older-prompt day with the newer prompt). Clear rerun_range first for any target day " +
+		"covered by it: forced replays of earlier-prompt answers do not stamp the current prompt marker, so a leftover " +
+		"rerun_range would re-extract those days in full after restart. Returns what was queued; enkeep_rerun_status " +
 		"(coding Agents) shows progress.",
 		InputSchema: map[string]any{"type": "object", "required": []string{"from", "to"}, "properties": map[string]any{
 			"from":  map[string]any{"type": "string", "pattern": `^\d{4}-\d{2}-\d{2}$`, "description": "first day, YYYY-MM-DD"},
 			"to":    map[string]any{"type": "string", "pattern": `^\d{4}-\d{2}-\d{2}$`, "description": "last day, YYYY-MM-DD, before today"},
-			"force": map[string]any{"type": "boolean", "default": false, "description": "read the days again even if already read with the current prompt"},
+			"force": map[string]any{"type": "boolean", "default": false, "description": "replay stored answers (including earlier prompt versions) and only call the model for missing/refused parts; omit to re-extract with a newer prompt"},
 		}}},
 	{Name: "enkeep_resettle", Description: "Settle every enkeep memory entry's status (candidate, stable, shifting, dormant, " +
 		"retired) again as of today, counting only the days the extraction really read with the model, and apply it. A " +
@@ -158,6 +169,20 @@ var writeTools = []tool{
 		"write/propose Focus person_card profiles to KB person pages with WAL/readback), or undo (undo a person_card " +
 		"writeback). A write: the hub confirms it on the user's phone unless its rules allow it.",
 		InputSchema: peopleManageSchema()},
+	{Name: "enkeep_rule_upsert", Description: "Add, update, or consolidate a rule inside a hub-managed rulebook with " +
+		"credential interception, three-tier deduplication and conflict detection, automatic supersede chaining, hard " +
+		"section/global line and byte budget validation, and optimistic-lock hub writes. A write: the hub confirms it " +
+		"through its connector gate unless allowed for the caller.",
+		InputSchema: ruleUpsertSchema()},
+	{Name: "enkeep_rule_retire", Description: "Retire (status=superseded) or withdraw (status=wrong) one or more active " +
+		"rules inside a hub-managed rulebook, moving them out of the active view into archived history without deleting " +
+		"ledger records. A write: the hub confirms it through its connector gate unless allowed for the caller.",
+		InputSchema: ruleRetireSchema()},
+	{Name: "enkeep_rule_import", Description: "Batch-import up to 200 rules idempotently into a hub-managed rulebook in " +
+		"one call, running credential interception, three-tier deduplication, hard section/global line and byte budget " +
+		"validation, and optimistic-lock hub writes (unchanged rules skip as noop). A write: the hub confirms it once " +
+		"through its connector gate unless allowed for the caller.",
+		InputSchema: ruleImportSchema()},
 }
 
 // overviewArgs checks enkeep_overview_run's arguments: the pass's kind and its period.
@@ -257,10 +282,12 @@ func listed(list []tool, name string) bool {
 
 func (a *app) connector(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	var in struct {
-		Contribution string          `json:"contribution"`
-		Name         string          `json:"name"`
-		Args         json.RawMessage `json:"args"`
-		RequestID    string          `json:"request_id"`
+		Contribution   string          `json:"contribution"`
+		Name           string          `json:"name"`
+		Args           json.RawMessage `json:"args"`
+		RequestID      string          `json:"request_id"`
+		ConversationID string          `json:"conversation_id"`
+		CallerSession  string          `json:"caller_session"`
 	}
 	if len(raw) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(raw))
@@ -303,7 +330,13 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		if !listed(writeTools, in.Name) {
 			return nil, &ext.Error{Code: "invalid", Message: "unknown action " + in.Name}
 		}
-		text, err := a.doOnce(in.RequestID, func() (string, error) { return a.callTool(ctx, in.Name, in.Args) })
+		callerSession := strings.TrimSpace(in.ConversationID)
+		if callerSession == "" {
+			callerSession = strings.TrimSpace(in.CallerSession)
+		}
+		text, err := a.doOnce(in.RequestID, func() (string, error) {
+			return a.callToolWithMeta(ctx, in.Name, in.Args, in.RequestID, callerSession)
+		})
 		if err != nil {
 			return nil, &ext.Error{Code: "invalid", Message: err.Error()}
 		}
@@ -479,6 +512,12 @@ func (a *app) describe(name string, raw json.RawMessage) (string, error) {
 			fmt.Fprintf(&b, "\n- %s", id)
 		}
 		return b.String(), nil
+	case "enkeep_rule_upsert":
+		return describeRuleUpsert(raw)
+	case "enkeep_rule_retire":
+		return describeRuleRetire(raw)
+	case "enkeep_rule_import":
+		return describeRuleImport(raw)
 	}
 	return "", errors.New("unknown action " + name)
 }
@@ -539,7 +578,21 @@ func strictDecode(raw json.RawMessage, out any) error {
 }
 
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+	return a.callToolWithMeta(ctx, name, raw, "", "")
+}
+
+func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMessage, requestID, callerSession string) (string, error) {
 	switch name {
+	case "enkeep_rule_list":
+		return a.ruleListTool(ctx, raw)
+	case "enkeep_rulebook_render":
+		return a.rulebookRenderTool(ctx, raw)
+	case "enkeep_rule_upsert":
+		return a.ruleUpsertTool(ctx, raw, requestID, callerSession)
+	case "enkeep_rule_retire":
+		return a.ruleRetireTool(ctx, raw, requestID, callerSession)
+	case "enkeep_rule_import":
+		return a.ruleImportTool(ctx, raw, requestID, callerSession)
 	case "enkeep_mark_wrong":
 		return a.markWrongTool(ctx, raw)
 	case "enkeep_people_manage":
@@ -665,6 +718,37 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		if p.Paused != "" {
 			fmt.Fprintf(&b, " Paused: %s.", p.Paused)
 		}
+		if a.backgroundPaused() {
+			b.WriteString("\nBackground schedule: paused (pause_background=true; online reads, UI, and explicit tools remain available).")
+		}
+		nowFn := a.c.Now
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		if bo := a.dailyBackoffStatus(nowFn()); bo != "" {
+			b.WriteString("\n" + bo)
+		}
+		if rr := a.readRefusedStatus(); rr != "" {
+			b.WriteString("\n" + rr)
+		}
+		if cp := a.weeklyCheckpoint(); cp != nil {
+			fmt.Fprintf(&b, "\nWeekly checkpoint: %s stage=%s completed=%d/%d model_calls=%d paused=%t updated=%s.",
+				cp.Week, cp.Stage, cp.CompletedTopStages(), curate.WeeklyTotalStages, cp.ModelCalls, cp.Paused, cp.UpdatedAt)
+		}
+		rh := a.runtimeHealth()
+		fmt.Fprintf(&b, "\nRuntime health: rss=%dMiB hwm=%dMiB swap=%dMiB heap_alloc=%.1fMiB heap_inuse=%.1fMiB limit=%dMiB gogc=%d state=%.1fMiB events=%.1fMiB archives=%d(%.1fMiB).",
+			rh.Sample.VmRSSBytes/memguard.MiB, rh.Sample.VmHWMBytes/memguard.MiB, rh.Sample.VmSwapBytes/memguard.MiB,
+			float64(rh.Sample.HeapAllocBytes)/float64(memguard.MiB), float64(rh.Sample.HeapInuseBytes)/float64(memguard.MiB),
+			rh.Sample.LimitBytes/memguard.MiB, rh.Sample.GOGC,
+			float64(rh.StateBytes)/float64(memguard.MiB), float64(rh.EventsActiveBytes)/float64(memguard.MiB),
+			rh.EventsArchiveCount, float64(rh.EventsArchiveBytes)/float64(memguard.MiB))
+		if len(rh.Alerts) > 0 {
+			msgs := make([]string, len(rh.Alerts))
+			for i, al := range rh.Alerts {
+				msgs[i] = fmt.Sprintf("[%s] %s", al.Level, al.Message)
+			}
+			b.WriteString("\nHealth alerts: " + strings.Join(msgs, "; ") + ".")
+		}
 		for _, l := range p.History {
 			b.WriteString("\nSession history: " + l + ".")
 		}
@@ -673,6 +757,12 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		}
 		b.WriteString("\n" + a.modelText())
 		b.WriteString("\nMemory source (" + a.memoryReading() + ").")
+		if wa := a.wireApplicabilityStatusLine(); wa != "" {
+			b.WriteString("\n" + wa)
+		}
+		if cl := a.claimsCorrectionLogStatusLine(); cl != "" {
+			b.WriteString("\n" + cl)
+		}
 		if diag := a.s3AndRecordingDiag(); diag != "" {
 			b.WriteString("\n" + diag)
 		}
@@ -699,7 +789,7 @@ func (a *app) seedSwitches() map[string]entry.SwitchSetting {
 
 // modelText says the model route and what it counted (docs/model-routes.md).
 func (a *app) modelText() string {
-	rt := a.route
+	rt := a.currentRoute()
 	if rt == nil {
 		return "Model route: off (model_route purpose): every call on the model of the extension's purpose in the hub's model settings."
 	}
@@ -708,7 +798,11 @@ func (a *app) modelText() string {
 	if primary == "" {
 		primary = "no primary model"
 	}
-	fmt.Fprintf(&b, "Model route: %s; fallback above %d estimated tokens %s, else %s.", primary, rt.LongAbove, rt.Long, rt.Short)
+	fmt.Fprintf(&b, "Model route: %s; fallback above %d estimated tokens %s, else %s", primary, rt.LongAbove, rt.Long, rt.Short)
+	if len(rt.Fallback) > 0 {
+		fmt.Fprintf(&b, "; then %s", strings.Join(rt.Fallback, " → "))
+	}
+	b.WriteByte('.')
 	if rt.Stats != nil {
 		snap := rt.Stats.Snapshot()
 		b.WriteString("\n" + snap.Summary())
@@ -733,10 +827,16 @@ func (a *app) modelText() string {
 // localDay is the local day in the curator's time zone.
 func (a *app) localDay() string {
 	now := time.Now
-	if a.c.Now != nil {
-		now = a.c.Now
+	loc := time.Local
+	if a != nil && a.c != nil {
+		if a.c.Now != nil {
+			now = a.c.Now
+		}
+		if a.c.Loc != nil {
+			loc = a.c.Loc
+		}
 	}
-	return now().In(a.c.Loc).Format("2006-01-02")
+	return now().In(loc).Format("2006-01-02")
 }
 
 // span says a list of days briefly: "2026-10-29..2026-11-13 (16)" when they follow each other, else the list.
@@ -816,36 +916,71 @@ func (a *app) recallCounts() string {
 	return "enkeep_recall: " + strings.Join(parts, "; ") + "."
 }
 
-// markWrongTool answers enkeep_mark_wrong: each entry marked wrong by the assistant with the reason, then the exits
-// compiled at once without the entries (as the page's "不对" does) and the state saved.
+// markWrongTool answers enkeep_mark_wrong (lock-free LiveDelta fast path + shared lineage writeback):
+//  1. Durably appends LiveDeltaMarkWrong event(s) to live-delta.jsonl WITHOUT acquiring c.runMu or c.St.Lock(),
+//     invalidating memory caches immediately so extension local exits suppress the targets in < 1s even while
+//     Daily/Weekly holds runMu.
+//  2. Non-blockingly attempts TryLockPrimary(): if idle, commits to L0 + ledger + portrait + withdraw + Save +
+//     Publish + Truncate immediately; if busy, schedules background drain and returns promptly with "Queued".
 func (a *app) markWrongTool(ctx context.Context, raw json.RawMessage) (string, error) {
 	ids, reason, err := markArgs(raw)
 	if err != nil {
 		return "", err
 	}
-	in := struct {
-		IDs    []string
-		Reason string
-	}{ids, reason}
-	if !a.c.St.LockWithin(toolWait) {
-		return a.queueMarks(in.IDs, in.Reason)
+	a.ensureLiveDeltaHooks()
+
+	// Step 1: Resolve lineage strictly lock-free and durably append to live-delta.jsonl (0 wait on runMu/St.Lock).
+	deltaEvs, unknown := a.buildLiveDeltaTombstoneEvents(store.LiveDeltaMarkWrong, ids, "assistant", reason, "")
+	appended, _, err := a.c.St.LiveDelta().AppendBatch(deltaEvs)
+	if err != nil {
+		return "", err
 	}
-	defer a.c.St.Unlock()
-	var marked, missing []string
-	for _, id := range in.IDs {
-		e, err := a.c.MarkWrongBy(id, "assistant", in.Reason)
-		if err != nil {
-			missing = append(missing, id)
-			continue
+	a.invalidateMemoryCaches()
+
+	// Step 2: Non-blocking primary commit when idle; otherwise leave LiveDelta active (<1s exit suppression)
+	// and schedule background drain once the active Daily/Weekly pass releases runMu/St.Lock().
+	unlock, ok := a.c.TryLockPrimary()
+	if !ok {
+		a.warmMemoryPoolAsync()
+		a.scheduleLiveDeltaDrain()
+		return a.queuedLiveDeltaMarkText(ids, unknown), nil
+	}
+
+	marked, missing, l0Changed := a.markWrongAndSyncLineageLocked(ids, "assistant", reason)
+	var maxSeq uint64
+	if len(appended) > 0 {
+		if a.c.St.S.AppliedLiveDelta == nil {
+			a.c.St.S.AppliedLiveDelta = map[string]string{}
 		}
-		marked = append(marked, fmt.Sprintf("%s (%s)", id, cut(recall.Line(e), 60)))
+		for _, ev := range appended {
+			a.c.St.S.AppliedLiveDelta[ev.EventID] = ev.At
+			if ev.Seq > maxSeq {
+				maxSeq = ev.Seq
+			}
+		}
 	}
-	if len(marked) > 0 {
+	drainSeq, _, _ := a.c.DrainLiveDeltaLocked()
+	if drainSeq > maxSeq {
+		maxSeq = drainSeq
+	}
+	if l0Changed {
 		a.withdraw(ctx)
+	}
+	if l0Changed || maxSeq > 0 {
 		if err := a.c.St.Save(); err != nil {
+			unlock()
 			return "", err
 		}
 		a.c.Publish()
+		if err := a.c.TruncateLiveDeltaAfterPublish(maxSeq); err != nil {
+			a.logf("enkeep-memory: mark_wrong live-delta truncate: %v", err)
+		}
+	}
+	unlock()
+
+	if len(marked) > 0 {
+		a.invalidateMemoryCaches()
+		a.warmMemoryPoolAsync()
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Marked wrong: %d entr(ies)", len(marked))
@@ -995,7 +1130,8 @@ func (a *app) peopleManageTool(ctx context.Context, raw json.RawMessage) (string
 	case "list":
 		st, _, done := a.c.Read()
 		defer done()
-		limit := a.c.Cfg.FocusLimit()
+		cfg := a.cfg()
+		limit := cfg.FocusLimit()
 		focus := people.FocusRoster(st.Contacts, limit, today)
 		all := people.Ranked(st.Contacts)
 		written, pending := 0, 0
@@ -1010,10 +1146,10 @@ func (a *app) peopleManageTool(ctx context.Context, raw json.RawMessage) (string
 				pending++
 			}
 		}
-		autoOn := slices.Contains(a.c.Cfg.AutoApplyKinds, "person_card")
+		autoOn := slices.Contains(cfg.AutoApplyKinds, "person_card")
 		var b strings.Builder
 		fmt.Fprintf(&b, "People roster: %d focus (limit=%d), %d total contacts, written_to_kb=%d, pending_kb=%d, auto_writeback=%t, dual_channel=%t.",
-			len(focus), limit, len(all), written, pending, autoOn, a.c.Cfg.PeoplePortraitDualChannel)
+			len(focus), limit, len(all), written, pending, autoOn, cfg.PeoplePortraitDualChannel)
 		if a.c.AutoApplyTripped("person_card") {
 			fmt.Fprintf(&b, "\nWarning: %s", a.c.AutoApplyBreakerWarning("person_card"))
 		}
@@ -1059,7 +1195,7 @@ func (a *app) peopleManageTool(ctx context.Context, raw json.RawMessage) (string
 		if err := a.c.SetPersonFocus(target, name, wantFocus); err != nil {
 			return "", err
 		}
-		people.RefreshFocusTiers(a.c.St.S.Contacts, a.c.Cfg.FocusLimit(), today)
+		people.RefreshFocusTiers(a.c.St.MutateContacts(), a.cfg().FocusLimit(), today)
 		if err := a.c.St.Save(); err != nil {
 			return "", err
 		}

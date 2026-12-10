@@ -27,11 +27,53 @@ type BuildOptions struct {
 	LedgerItems []entry.ResidentLedgerItem
 	// Existing optionally carries user confirmations, rejections, and edits across rebuilds.
 	Existing *Portrait
+	// RejectedLineages optionally supplies shared lineage rejection tombstones from ledger-state.json.
+	RejectedLineages []entry.LineageTombstone
+	// ExtraEntries optionally supplies streaming-discovered cold candidate entries without copying st.Entries.
+	ExtraEntries []*entry.Entry
+	// ApplicabilityMerge selects off (default) | shadow | on: on keeps a
+	// guardrail claim's source space; shadow only notes which claims it would
+	// keep it on (see RecordShadowSnapshot). Building never writes a file.
+	ApplicabilityMerge string
+}
+
+// EntryProducesClaim reports whether e yields a portrait claim in any of langs under st's switches/onboarding.
+// Used by streaming cold-tier keep selection to inspect cold entries one at a time without loading the cold tier.
+func EntryProducesClaim(st *store.State, e *entry.Entry, langs []string) bool {
+	if st == nil || e == nil {
+		return false
+	}
+	if len(langs) == 0 {
+		langs = []string{"zh-Hans"}
+	}
+	for _, lang := range langs {
+		l := strings.TrimSpace(lang)
+		if l == "" {
+			l = "zh-Hans"
+		}
+		if _, _, _, ok := claimFromEntry(st, e, l); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // Build deterministically compiles the 10-dimension Portrait from st and opts.
 // It never calls a model and never mutates st.
 func Build(st *store.State, opts BuildOptions) *Portrait {
+	p, _ := buildWithKeep(st, opts, false)
+	return p
+}
+
+// KeepEntryIDs returns the exact set of st.Entries IDs that contribute to Build(st, opts) (surviving claims,
+// merged duplicate claims, claims that suppress re-attachment of Existing entries, and the latest-day entry when
+// opts.DataThrough is empty). Used by sidecar keep tightening to avoid pinning dropped candidates.
+func KeepEntryIDs(st *store.State, opts BuildOptions) map[string]bool {
+	_, keep := buildWithKeep(st, opts, true)
+	return keep
+}
+
+func buildWithKeep(st *store.State, opts BuildOptions, collectKeep bool) (*Portrait, map[string]bool) {
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -42,93 +84,194 @@ func Build(st *store.State, opts BuildOptions) *Portrait {
 	}
 	zh := isChinese(lang)
 
+	mode := resolveApplicabilityMerge(opts.ApplicabilityMerge)
+	preserveOrigin := mode == ApplicabilityMergeOn
+
 	p := New(lang)
 	p.GeneratedAt = now.UTC().Format(time.RFC3339)
 	p.Day = now.UTC().Format("2006-01-02")
 	p.DataThrough = strings.TrimSpace(opts.DataThrough)
 	p.Mode = ModeDeterministic
+	p.PreserveGuardrailOrigin = preserveOrigin
 
-	// Index existing user decisions so confirmations, rejections, and edits survive rebuilds.
+	var keep map[string]bool
+	if collectKeep {
+		keep = map[string]bool{}
+	}
+	keepID := func(id string) {
+		if !collectKeep || id == "" {
+			return
+		}
+		if b := baseEntryID(id); b != "" {
+			keep[b] = true
+		}
+	}
+
+	// Seed shared lineage rejection tombstones from Existing and external ledger tombstones.
+	if opts.Existing != nil {
+		p.MergeTombstones(opts.Existing.RejectedLineages)
+	}
+	p.MergeTombstones(opts.RejectedLineages)
+
+	// Index existing user decisions so confirmations, rejections, and edits survive rebuilds by lineage & ID.
 	existingByID := map[string]PortraitClaim{}
+	var existingAll []PortraitClaim
 	if opts.Existing != nil {
 		for _, cl := range opts.Existing.AllClaims() {
 			if cl.ID != "" {
 				existingByID[cl.ID] = cl
 			}
+			existingAll = append(existingAll, cl)
+			if cl.Status == entry.PortraitStatusRejected {
+				p.AddLineageTombstone(entry.LineageTombstone{
+					LedgerRef:       ClaimLedgerRef(cl),
+					EvidenceIDs:     ClaimBaseEvidenceIDs(cl),
+					TextFingerprint: norm.Q(cl.Shown()),
+					MarkedBy:        "portrait_reject",
+					MarkedAt:        cl.UpdatedAt,
+					Reason:          "portrait_rejected",
+				})
+			}
 		}
 	}
 
 	type rawClaim struct {
-		claim    PortraitClaim
-		priority int
-		weight   int
+		claim      PortraitClaim
+		priority   int
+		weight     int
+		srcEntryID string
 	}
 	byDim := map[string][]rawClaim{}
 	maxDataDay := p.DataThrough
+	maxDayEntryID := ""
 
-	recordDay := func(day string) {
+	recordDay := func(day, entryID string) {
 		day = strings.TrimSpace(day)
 		if len(day) >= 10 {
 			day = day[:10]
 		}
 		if len(day) == 10 && day > maxDataDay {
 			maxDataDay = day
+			maxDayEntryID = entryID
 		}
 	}
 
-	// 1. Collect from store.State entries.
+	// 1. Collect from store.State entries (plus any streaming-discovered ExtraEntries not already hot).
 	if st != nil {
-		ids := make([]string, 0, len(st.Entries))
+		var extraByID map[string]*entry.Entry
+		ids := make([]string, 0, len(st.Entries)+len(opts.ExtraEntries))
 		for id := range st.Entries {
 			ids = append(ids, id)
+		}
+		for _, e := range opts.ExtraEntries {
+			if e != nil && e.ID != "" && st.Entries[e.ID] == nil {
+				if extraByID == nil {
+					extraByID = make(map[string]*entry.Entry, len(opts.ExtraEntries))
+				}
+				if extraByID[e.ID] == nil {
+					extraByID[e.ID] = e
+					ids = append(ids, e.ID)
+				}
+			}
 		}
 		sort.Strings(ids)
 		for _, id := range ids {
 			e := st.Entries[id]
-			cl, prio, wt, ok := claimFromEntry(st, e, lang)
+			if e == nil && extraByID != nil {
+				e = extraByID[id]
+			}
+			cl, prio, wt, ok := claimFromEntryWithOrigin(st, e, lang, preserveOrigin)
 			if !ok {
 				continue
 			}
-			recordDay(e.Last)
-			byDim[cl.Dimension] = append(byDim[cl.Dimension], rawClaim{claim: cl, priority: prio, weight: wt})
+			if mode == ApplicabilityMergeShadow && cl.Dimension == entry.PortraitDimGuardrails && strings.TrimSpace(e.OriginSpace) != "" {
+				p.shadowOrigins = append(p.shadowOrigins, cl.ID)
+			}
+			recordDay(e.Last, id)
+			byDim[cl.Dimension] = append(byDim[cl.Dimension], rawClaim{claim: cl, priority: prio, weight: wt, srcEntryID: id})
 		}
 	}
 
-	// 2. Sync guardrails and cognitive patterns from ledger projections (v0.5 §4.3).
+	// 2. Sync guardrails and cognitive patterns from ledger projections (with quote hydration).
 	for _, lr := range opts.LedgerItems {
-		cl, prio, wt, ok := claimFromLedgerItem(lr, lang)
+		cl, prio, wt, ok := claimFromLedgerItemWithOrigin(st, lr, lang, preserveOrigin)
 		if !ok {
 			continue
 		}
-		recordDay(lr.LastEvidenceAt)
+		if mode == ApplicabilityMergeShadow && cl.Dimension == entry.PortraitDimGuardrails && strings.TrimSpace(lr.OriginSpace) != "" {
+			p.shadowOrigins = append(p.shadowOrigins, cl.ID)
+		}
+		recordDay(lr.LastEvidenceAt, "")
 		byDim[cl.Dimension] = append(byDim[cl.Dimension], rawClaim{claim: cl, priority: prio, weight: wt})
 	}
 
 	// 3. Re-attach any user-authored/edited claims from Existing that no longer have a matching state entry.
-	seenFromBuild := map[string]bool{}
+	seenFromBuild := map[string]string{} // claim ID -> srcEntryID (or "non-entry")
+	type builtRef struct {
+		claim      PortraitClaim
+		srcEntryID string
+	}
+	var allBuilt []builtRef
 	for _, list := range byDim {
 		for _, rc := range list {
-			seenFromBuild[rc.claim.ID] = true
+			if _, exists := seenFromBuild[rc.claim.ID]; !exists {
+				seenFromBuild[rc.claim.ID] = rc.srcEntryID
+			}
+			allBuilt = append(allBuilt, builtRef{claim: rc.claim, srcEntryID: rc.srcEntryID})
 		}
 	}
 	for id, old := range existingByID {
-		if seenFromBuild[id] {
+		if srcID, ok := seenFromBuild[id]; ok {
+			keepID(srcID)
+			continue
+		}
+		if old.Status == entry.PortraitStatusRejected {
+			continue
+		}
+		if claimMatchesAnyTombstone(old, p.RejectedLineages) {
+			continue
+		}
+		// Skip re-attaching if a rebuilt claim in the same dimension already covers this lineage.
+		covered := false
+		for _, built := range allBuilt {
+			if built.claim.Dimension == old.Dimension && (claimsShareLedgerRef(built.claim, old) || claimsShareEvidenceHalf(built.claim, old)) {
+				keepID(built.srcEntryID)
+				covered = true
+				break
+			}
+		}
+		if covered {
 			continue
 		}
 		if old.SourceKind == SourceUserEdited || old.UserEdit != nil {
 			if spec, ok := DimSpecOf(old.Dimension); ok {
-				enforceClaimInvariants(&old, spec)
+				enforceClaimInvariantsWithOrigin(&old, spec, preserveOrigin)
 				byDim[old.Dimension] = append(byDim[old.Dimension], rawClaim{claim: old, priority: 0, weight: 1000})
+			}
+		} else if old.SourceKind == SourceOverviewSynth {
+			// v0.7: the overview's profile and boundary claims live in the portrait from their migration on.
+			if spec, ok := DimSpecOf(old.Dimension); ok {
+				enforceClaimInvariantsWithOrigin(&old, spec, preserveOrigin)
+				byDim[old.Dimension] = append(byDim[old.Dimension], rawClaim{claim: old, priority: 2, weight: 500})
 			}
 		}
 	}
 
-	// 4. Deduplicate, preserve user decisions, sort, and cap per dimension.
+	// 4. Preserve user decisions (negation-first), apply 4-level lineage dedup, sort, and cap per dimension.
 	var basisClaims []PortraitClaim
 	for i := range p.Sections {
 		sec := &p.Sections[i]
 		spec, _ := DimSpecOf(sec.Dimension)
 		raw := byDim[sec.Dimension]
+		for k := range raw {
+			cl := raw[k].claim
+			cl = applyExistingAndTombstones(cl, existingByID, existingAll, p)
+			if len(cl.Quotes) == 0 && st != nil {
+				cl.Quotes = hydrateQuotesForClaim(st, claimLookupIDs(cl), MaxQuotesPerClaim)
+			}
+			enforceClaimInvariantsWithOrigin(&cl, spec, preserveOrigin)
+			raw[k].claim = cl
+		}
 		sort.SliceStable(raw, func(a, b int) bool {
 			if raw[a].claim.Status != raw[b].claim.Status {
 				return statusOrder(raw[a].claim.Status) < statusOrder(raw[b].claim.Status)
@@ -146,39 +289,76 @@ func Build(st *store.State, opts BuildOptions) *Portrait {
 		})
 
 		var kept []PortraitClaim
-		seenText := map[string]int{} // canonical text -> index in kept
 		for _, rc := range raw {
 			cl := rc.claim
-			if prev, ok := existingByID[cl.ID]; ok {
-				cl = mergeExistingDecision(cl, prev)
-			}
-			enforceClaimInvariants(&cl, spec)
-			key := norm.Q(cl.Shown())
-			if key == "" {
+			if norm.Q(cl.Shown()) == "" {
 				continue
 			}
-			if idx, dup := seenText[key]; dup {
-				kept[idx] = mergeDuplicateClaims(kept[idx], cl)
-				continue
-			}
-			// Also fold near-duplicate claims in the same dimension (Jaccard >= 0.72).
-			nearIdx := -1
+			// 4-level lineage & semantic deduplication:
+			//   Level 1: Exact LedgerRef match
+			//   Level 2: Shared base EvidenceIDs >= 50% overlap
+			//   Level 3: Exact normalized text match
+			//   Level 4: Near-duplicate semantic match (same-source Jaccard >= 0.72; cross-source Jaccard >= 0.48 or Overlap >= 0.65)
+			var matchIdxs []int
 			for idx, ex := range kept {
-				if norm.Jaccard(ex.Shown(), cl.Shown()) >= 0.72 {
-					nearIdx = idx
-					break
+				if claimMatchLevel(ex, cl) > 0 {
+					matchIdxs = append(matchIdxs, idx)
 				}
 			}
-			if nearIdx >= 0 {
-				kept[nearIdx] = mergeDuplicateClaims(kept[nearIdx], cl)
+			if len(matchIdxs) > 0 {
+				keepID(rc.srcEntryID)
+				first := matchIdxs[0]
+				merged := mergeDuplicateClaims(kept[first], cl)
+				for _, extraIdx := range matchIdxs[1:] {
+					merged = mergeDuplicateClaims(merged, kept[extraIdx])
+				}
+				if preserveOrigin && spec.Group == GroupGuardrails {
+					merged.OriginSpace = foldedGuardrailOrigin(kept, matchIdxs, cl)
+				}
+				merged = enforceTombstoneOnClaim(merged, p)
+				enforceClaimInvariantsWithOrigin(&merged, spec, preserveOrigin)
+				kept[first] = merged
+				// Remove any transitively folded secondary indices from back to front.
+				for m := len(matchIdxs) - 1; m >= 1; m-- {
+					idx := matchIdxs[m]
+					kept = append(kept[:idx], kept[idx+1:]...)
+				}
 				continue
 			}
-			if len(kept) >= MaxClaimsPerDim {
+			cl = enforceTombstoneOnClaim(cl, p)
+			enforceClaimInvariantsWithOrigin(&cl, spec, preserveOrigin)
+			liveKept := 0
+			for _, ex := range kept {
+				if ex.Status != entry.PortraitStatusRejected {
+					liveKept++
+				}
+			}
+			if cl.Status != entry.PortraitStatusRejected && liveKept >= MaxClaimsPerDim {
 				continue
 			}
-			seenText[key] = len(kept)
+			if cl.Status == entry.PortraitStatusRejected && len(kept) >= MaxClaimsPerDim*2 {
+				continue
+			}
+			keepID(rc.srcEntryID)
 			kept = append(kept, cl)
 		}
+		// Final belt-and-suspenders tombstone & mandatory quote gate pass across kept claims.
+		for k := range kept {
+			kept[k] = enforceTombstoneOnClaim(kept[k], p)
+			if len(kept[k].Quotes) == 0 && st != nil {
+				kept[k].Quotes = hydrateQuotesForClaim(st, claimLookupIDs(kept[k]), MaxQuotesPerClaim)
+			}
+			enforceClaimInvariantsWithOrigin(&kept[k], spec, preserveOrigin)
+			enforceConfirmedQuoteGate(&kept[k], spec)
+			if collectKeep {
+				for _, eid := range ClaimBaseEvidenceIDs(kept[k]) {
+					keepID(eid)
+				}
+			}
+		}
+		sort.SliceStable(kept, func(a, b int) bool {
+			return statusOrder(kept[a].Status) < statusOrder(kept[b].Status)
+		})
 		sec.Claims = kept
 		sec.Summary = buildSectionSummary(sec, zh)
 		basisClaims = append(basisClaims, kept...)
@@ -186,13 +366,17 @@ func Build(st *store.State, opts BuildOptions) *Portrait {
 
 	if p.DataThrough == "" && maxDataDay != "" {
 		p.DataThrough = maxDataDay
+		keepID(maxDayEntryID)
 	}
-	// Deterministic BioOverview is composed STRICTLY from confirmed claims in the 5 general dimensions
+	// Deterministic BioOverview & BioSentences are composed STRICTLY from confirmed claims in the 5 general dimensions
 	// (0 sensitive claims, 0 proposed claims, 0 ops/collab rules).
-	p.BioOverview = buildDeterministicBioOverview(p, zh)
+	p.BioOverview, p.BioSentences = buildDeterministicBio(p, zh)
 	p.recount()
-	p.BasisHash = computeBasisHash(lang, basisClaims)
-	return p
+	p.BasisHash = computeBasisHash(lang, basisClaims, p.RejectedLineages)
+	if mode == ApplicabilityMergeShadow {
+		p.shadowBuilt = true
+	}
+	return p, keep
 }
 
 func statusOrder(s string) int {
@@ -206,9 +390,203 @@ func statusOrder(s string) int {
 	}
 }
 
-func mergeExistingDecision(cur, prev PortraitClaim) PortraitClaim {
-	if prev.Status == entry.PortraitStatusRejected {
+func claimSourcePrecedence(sourceKind string) int {
+	switch sourceKind {
+	case SourceUserEdited:
+		return 4
+	case SourceLedgerSynced:
+		return 3
+	case SourceSelfStatement, SourceMultiScene:
+		return 2
+	case SourceSeedConfirmed:
+		return 1
+	case SourceSeedHypothesis:
+		return 0
+	default:
+		return 0
+	}
+}
+
+func hasUserEditedText(cl PortraitClaim) bool {
+	return cl.SourceKind == SourceUserEdited || (cl.UserEdit != nil && strings.TrimSpace(cl.UserEdit.Text) != "")
+}
+
+func claimMatchesAnyTombstone(cl PortraitClaim, tombstones []entry.LineageTombstone) bool {
+	for _, ts := range tombstones {
+		if claimMatchesTombstone(cl, ts) {
+			return true
+		}
+	}
+	return false
+}
+
+func enforceTombstoneOnClaim(cl PortraitClaim, p *Portrait) PortraitClaim {
+	if p == nil {
+		return cl
+	}
+	if cl.Status == entry.PortraitStatusRejected || claimMatchesAnyTombstone(cl, p.RejectedLineages) {
+		cl.Status = entry.PortraitStatusRejected
+		// Coalesce full merged lineage back into p.RejectedLineages (preserving distinct existing LedgerRef origins).
+		evIDs := ClaimBaseEvidenceIDs(cl)
+		ref := ClaimLedgerRef(cl)
+		if ref != "" || len(evIDs) > 0 || norm.Q(cl.Shown()) != "" {
+			if !claimMatchesAnyTombstone(cl, p.RejectedLineages) {
+				p.AddLineageTombstone(entry.LineageTombstone{
+					LedgerRef:       ref,
+					EvidenceIDs:     evIDs,
+					TextFingerprint: norm.Q(cl.Shown()),
+					MarkedBy:        "portrait_reject",
+					MarkedAt:        cl.UpdatedAt,
+					Reason:          "portrait_rejected",
+				})
+			} else if len(evIDs) > 0 {
+				// Enrich matching same-origin tombstone with merged base EvidenceIDs without expanding across
+				// distinct LedgerRef origins (preserves invariant collateral boundaries).
+				for i := range p.RejectedLineages {
+					cur := &p.RejectedLineages[i]
+					if cur.LedgerRef != "" && ref != "" && cur.LedgerRef != ref {
+						continue
+					}
+					if claimMatchesTombstone(cl, *cur) {
+						cur.EvidenceIDs = entry.NormalizeLineageIDs(
+							append(slices.Clone(cur.EvidenceIDs), evIDs...),
+						)
+						if cur.LedgerRef == "" && ref != "" {
+							cur.LedgerRef = ref
+						}
+					}
+				}
+			}
+		}
+	}
+	return cl
+}
+
+func applyExistingAndTombstones(cur PortraitClaim, existingByID map[string]PortraitClaim, existingAll []PortraitClaim, p *Portrait) PortraitClaim {
+	// 1. Shared lineage tombstones take absolute precedence (negation-first).
+	if p != nil && claimMatchesAnyTombstone(cur, p.RejectedLineages) {
 		cur.Status = entry.PortraitStatusRejected
+		return enforceTombstoneOnClaim(cur, p)
+	}
+	// 2. Match existing claims by lineage (LedgerRef or EvidenceIDs overlap) FIRST, then by exact ID.
+	var matches []PortraitClaim
+	seenIdx := map[int]bool{}
+	for i, prev := range existingAll {
+		if prev.ID == cur.ID {
+			seenIdx[i] = true
+			matches = append(matches, prev)
+			continue
+		}
+		if claimsShareLedgerRef(cur, prev) {
+			seenIdx[i] = true
+			matches = append(matches, prev)
+			continue
+		}
+		if prev.Status == entry.PortraitStatusRejected && sharesAnyID(ClaimBaseEvidenceIDs(cur), ClaimBaseEvidenceIDs(prev)) {
+			seenIdx[i] = true
+			matches = append(matches, prev)
+			continue
+		}
+		if prev.Dimension == cur.Dimension && claimsShareEvidenceHalf(cur, prev) {
+			seenIdx[i] = true
+			matches = append(matches, prev)
+		}
+	}
+	if prev, ok := existingByID[cur.ID]; ok {
+		already := false
+		for i := range existingAll {
+			if seenIdx[i] && existingAll[i].ID == prev.ID {
+				already = true
+				break
+			}
+		}
+		if !already {
+			matches = append(matches, prev)
+		}
+	}
+	// Negation-first across all matching prior decisions.
+	for _, prev := range matches {
+		if prev.Status == entry.PortraitStatusRejected {
+			cur = mergeExistingDecision(cur, prev)
+			return enforceTombstoneOnClaim(cur, p)
+		}
+	}
+	for _, prev := range matches {
+		cur = mergeExistingDecision(cur, prev)
+	}
+	return enforceTombstoneOnClaim(cur, p)
+}
+
+func claimsShareLedgerRef(a, b PortraitClaim) bool {
+	ra, rb := ClaimLedgerRefs(a), ClaimLedgerRefs(b)
+	return sharesAnyID(ra, rb)
+}
+
+func claimsShareEvidenceHalf(a, b PortraitClaim) bool {
+	ea, eb := ClaimBaseEvidenceIDs(a), ClaimBaseEvidenceIDs(b)
+	if len(ea) == 0 || len(eb) == 0 {
+		return false
+	}
+	shared := 0
+	for _, id := range ea {
+		if slices.Contains(eb, id) {
+			shared++
+		}
+	}
+	if shared == 0 {
+		return false
+	}
+	return shared*2 >= min(len(ea), len(eb))
+}
+
+func crossOverlapEligible(a, b string) bool {
+	qa, qb := norm.Q(a), norm.Q(b)
+	return utf8.RuneCountInString(qa) >= 6 && utf8.RuneCountInString(qb) >= 6
+}
+
+// claimMatchLevel classifies duplicate claims in the same dimension into four levels:
+//
+//	1: exact LedgerRef match
+//	2: shared base EvidenceIDs >= 50% overlap (|A∩B| / min(|A|,|B|) >= 0.50)
+//	3: exact normalized text match (norm.Q)
+//	4: near-duplicate semantic match (same-source Jaccard >= 0.72; cross-source Jaccard >= 0.48 or Overlap >= 0.65)
+func claimMatchLevel(a, b PortraitClaim) int {
+	if claimsShareLedgerRef(a, b) {
+		return 1
+	}
+	if claimsShareEvidenceHalf(a, b) {
+		return 2
+	}
+	qa, qb := norm.Q(a.Shown()), norm.Q(b.Shown())
+	if qa != "" && qa == qb {
+		return 3
+	}
+	if a.SourceKind == b.SourceKind {
+		if norm.Jaccard(a.Shown(), b.Shown()) >= 0.72 {
+			return 4
+		}
+		return 0
+	}
+	if norm.Jaccard(a.Shown(), b.Shown()) >= 0.48 {
+		return 4
+	}
+	if crossOverlapEligible(a.Shown(), b.Shown()) && norm.Overlap(a.Shown(), b.Shown()) >= 0.65 {
+		return 4
+	}
+	return 0
+}
+
+// mergeExistingDecision applies a prior user decision to cur with strict negation-first semantics:
+// once either side is rejected, the merged result ALWAYS stays rejected and can never resurrect.
+func mergeExistingDecision(cur, prev PortraitClaim) PortraitClaim {
+	if cur.Status == entry.PortraitStatusRejected || prev.Status == entry.PortraitStatusRejected {
+		cur.Status = entry.PortraitStatusRejected
+		cur.LedgerRef = firstNonEmpty(ClaimLedgerRef(cur), ClaimLedgerRef(prev))
+		for _, eid := range prev.EvidenceIDs {
+			if eid != "" && !slices.Contains(cur.EvidenceIDs, eid) {
+				cur.EvidenceIDs = append(cur.EvidenceIDs, eid)
+			}
+		}
 		if prev.UpdatedAt > cur.UpdatedAt {
 			cur.UpdatedAt = prev.UpdatedAt
 		}
@@ -234,12 +612,63 @@ func mergeExistingDecision(cur, prev PortraitClaim) PortraitClaim {
 	return cur
 }
 
+// mergeDuplicateClaims merges two duplicate claims under strict 4-tier negation-first rules:
+//  1. Negation-first: if either side is rejected, merged status is unconditionally rejected.
+//  2. User-edit wins: SourceUserEdited / UserEdit wording takes precedence over generated wording.
+//  3. Confirmed > Proposed: confirmed status and wording beat proposed.
+//  4. Same status precedence: ledger_synced > self_statement/multi_scene > seed_confirmed > seed_hypothesis.
+//
+// All backing lineage (LedgerRef, EvidenceIDs), Subjects, and Quotes are always unioned.
 func mergeDuplicateClaims(a, b PortraitClaim) PortraitClaim {
-	if statusOrder(b.Status) < statusOrder(a.Status) {
-		a.Status = b.Status
+	aRejected := a.Status == entry.PortraitStatusRejected
+	bRejected := b.Status == entry.PortraitStatusRejected
+
+	// Decide whose wording/source becomes canonical on the survivor.
+	adoptBText := false
+	switch {
+	case hasUserEditedText(a) && !hasUserEditedText(b):
+		adoptBText = false
+	case hasUserEditedText(b) && !hasUserEditedText(a):
+		adoptBText = true
+	case !aRejected && !bRejected && a.Status != entry.PortraitStatusConfirmed && b.Status == entry.PortraitStatusConfirmed:
+		adoptBText = true
+	case !aRejected && !bRejected && a.Status == entry.PortraitStatusConfirmed && b.Status != entry.PortraitStatusConfirmed:
+		adoptBText = false
+	default:
+		if claimSourcePrecedence(b.SourceKind) > claimSourcePrecedence(a.SourceKind) {
+			adoptBText = true
+		}
 	}
+
+	if adoptBText {
+		a.ID = b.ID
+		a.Text = b.Text
+		a.SourceKind = b.SourceKind
+		if b.UserEdit != nil && strings.TrimSpace(b.UserEdit.Text) != "" {
+			a.UserEdit = b.UserEdit
+		}
+	} else if a.UserEdit == nil && b.UserEdit != nil && strings.TrimSpace(b.UserEdit.Text) != "" {
+		a.UserEdit = b.UserEdit
+	}
+
+	// Status resolution: STRICT NEGATION-FIRST.
+	switch {
+	case aRejected || bRejected:
+		a.Status = entry.PortraitStatusRejected
+	case hasUserEditedText(a) || hasUserEditedText(b):
+		a.Status = entry.PortraitStatusConfirmed
+	case a.Status == entry.PortraitStatusConfirmed || b.Status == entry.PortraitStatusConfirmed:
+		a.Status = entry.PortraitStatusConfirmed
+	default:
+		a.Status = entry.PortraitStatusProposed
+	}
+
 	if b.Confidence == ConfidenceHigh {
 		a.Confidence = ConfidenceHigh
+	}
+	a.GuardrailExempt = a.GuardrailExempt || b.GuardrailExempt
+	if ref := firstNonEmpty(ClaimLedgerRef(a), ClaimLedgerRef(b)); ref != "" {
+		a.LedgerRef = ref
 	}
 	for _, eid := range b.EvidenceIDs {
 		if eid != "" && !slices.Contains(a.EvidenceIDs, eid) {
@@ -269,6 +698,15 @@ func mergeDuplicateClaims(a, b PortraitClaim) PortraitClaim {
 	return a
 }
 
+func firstNonEmpty(xs ...string) string {
+	for _, s := range xs {
+		if s = strings.TrimSpace(s); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 // ---- Entry classification & routing ----------------------------------------------------------------------------
 
 var (
@@ -285,7 +723,7 @@ var (
 		`\b(go\s+test|go\s+build|go\s+vet|git\s+(push|rebase|merge|checkout)|docker|kubectl|ssh\s+|scp\s+|rsync\s+|` +
 		`mcp\s+server|memory\.entries|kb\.update|decisions_query|send_message|run_command|draft\s+pr|squash\s+merge|ci\s+gate)\b`)
 
-	// Fiction & API-quota false-positive guards (v0.5 §2.5) so non-private entries aren't misrouted to sensitive dims.
+	// Fiction & API-quota false-positive guards so non-private entries aren't misrouted to sensitive dims.
 	fictionCtxRe = regexp.MustCompile(`(?i)角色|人设|设定|剧本|小说|动画|漫画|剧情|主角|配角|身高\s*\d{3}|世界观|\b(character|fictional|novel|anime|manga|plot|protagonist)\b`)
 	apiQuotaRe   = regexp.MustCompile(`(?i)配额|限流|rate\s*limit|回补|拉取|同步脚本|API|接口|字段|webhook|token`)
 
@@ -408,7 +846,236 @@ func effectivePortraitCategories(e *entry.Entry, text string, guardrail bool) []
 	return cats
 }
 
+// claimLookupIDs returns all entry and ledger IDs associated with cl for quote hydration.
+func claimLookupIDs(cl PortraitClaim) []string {
+	out := make([]string, 0, len(cl.EvidenceIDs)+1)
+	if ref := strings.TrimSpace(cl.LedgerRef); ref != "" {
+		out = append(out, ref)
+	}
+	out = append(out, cl.EvidenceIDs...)
+	return out
+}
+
+// isClaimExemptFromMandatoryQuote reports whether cl is exempt from the mandatory quote gate:
+// user hand-edited claims, explicitly confirmed seeds, and sensitive dimensions are exempt.
+func isClaimExemptFromMandatoryQuote(cl PortraitClaim, spec DimSpec) bool {
+	if spec.Group == GroupSensitive || len(cl.Categories) > 0 {
+		return true
+	}
+	if cl.SourceKind == SourceUserEdited || hasUserEditedText(cl) || cl.SourceKind == SourceSeedConfirmed {
+		return true
+	}
+	return false
+}
+
+// enforceConfirmedQuoteGate ensures no non-sensitive confirmed claim (except user-edited and confirmed seeds)
+// lacks backing quotes. Claims with zero quotes are demoted to proposed until real quotes arrive.
+func enforceConfirmedQuoteGate(cl *PortraitClaim, spec DimSpec) {
+	if cl == nil || cl.Status != entry.PortraitStatusConfirmed {
+		return
+	}
+	if isClaimExemptFromMandatoryQuote(*cl, spec) {
+		return
+	}
+	if len(cl.Quotes) == 0 {
+		cl.Status = entry.PortraitStatusProposed
+	}
+}
+
+// hydrateQuotesForClaim resolves up to n representative, deduplicated backing quotes from st for evIDs,
+// penetrating class/abstract Members (up to 3 hops, cycle-safe) and ledger_synced backing entries.
+// Genuine non-S6 direct user quotes (entry.IsNonS6UserQuoteEvidence) are prioritized before confirmed-seed /
+// self-report user quotes; S6 assistant notes, reported third-party quotes, and automated dispatches are excluded.
+func hydrateQuotesForClaim(st *store.State, evIDs []string, n int) []PortraitQuote {
+	if st == nil || len(evIDs) == 0 {
+		return nil
+	}
+	if n <= 0 {
+		n = MaxQuotesPerClaim
+	}
+	const maxDepth = 3
+
+	type queueNode struct {
+		id    string
+		depth int
+	}
+	var queue []queueNode
+	enqueued := map[string]bool{}
+	enqueue := func(raw string, depth int) {
+		id := baseEntryID(raw)
+		if id == "" || enqueued[id] {
+			return
+		}
+		if st.Entries[id] != nil {
+			enqueued[id] = true
+			queue = append(queue, queueNode{id: id, depth: depth})
+			return
+		}
+		// Reverse-lookup ledger rule IDs against live entries linked via e.LedgerRef.
+		if isLedgerRuleID(id) {
+			var linked []string
+			for eid, e := range st.Entries {
+				if e != nil && strings.TrimSpace(e.LedgerRef) == id && !enqueued[eid] {
+					linked = append(linked, eid)
+				}
+			}
+			sort.Strings(linked)
+			for _, eid := range linked {
+				enqueued[eid] = true
+				queue = append(queue, queueNode{id: eid, depth: depth})
+			}
+		}
+	}
+	for _, raw := range evIDs {
+		enqueue(raw, 0)
+	}
+
+	type candQuote struct {
+		tier  int // 0 = IsNonS6UserQuoteEvidence, 1 = non-S6 confirmed-seed/self-report/WhoSelf fallback
+		quote PortraitQuote
+		normQ string
+	}
+	var cands []candQuote
+	seenNorm := map[string]int{} // normQ -> index in cands
+
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		e := st.Entries[cur.id]
+		if e == nil {
+			continue
+		}
+		for _, ev := range e.Evidence {
+			q := strings.TrimSpace(st.QuoteOf(ev))
+			if q == "" {
+				continue
+			}
+			tier := -1
+			switch {
+			case entry.IsNonS6UserQuoteEvidence(ev):
+				tier = 0
+			case !ev.Reported && ev.Source != entry.SrcMemory &&
+				ev.Authority != entry.AuthAutomatedDispatch && ev.SessionClass != entry.SessionScheduled &&
+				(ev.Authority == entry.AuthUserConfirmedSeed || ev.Who == entry.WhoSelf || e.Origin == entry.SelfReport):
+				tier = 1
+			default:
+				continue
+			}
+			cleaned := clipRunes(cleanLine(q), 180)
+			nq := norm.Q(cleaned)
+			if nq == "" {
+				continue
+			}
+			pq := PortraitQuote{
+				Text:   cleaned,
+				Ref:    ev.Ref,
+				Day:    ev.Day,
+				Source: ev.Source,
+			}
+			if idx, dup := seenNorm[nq]; dup {
+				// Keep the higher-priority tier or newer day for the same normalized quote.
+				prev := cands[idx]
+				if tier < prev.tier || (tier == prev.tier && pq.Day > prev.quote.Day) {
+					cands[idx] = candQuote{tier: tier, quote: pq, normQ: nq}
+				}
+				continue
+			}
+			seenNorm[nq] = len(cands)
+			cands = append(cands, candQuote{tier: tier, quote: pq, normQ: nq})
+		}
+		if cur.depth < maxDepth && len(e.Members) > 0 {
+			missingMember := false
+			for _, mid := range e.Members {
+				if st.Entries[mid] != nil {
+					enqueue(mid, cur.depth+1)
+				} else {
+					missingMember = true
+				}
+			}
+			if missingMember && e.MemberSummary != nil {
+				for _, mpq := range e.MemberSummary.PortraitQuotes {
+					if cur.depth+mpq.Depth > maxDepth {
+						continue
+					}
+					q := strings.TrimSpace(st.QuoteOf(entry.Evidence{Quote: mpq.Quote, QuoteRef: mpq.QuoteRef}))
+					if q == "" {
+						continue
+					}
+					cleaned := clipRunes(cleanLine(q), 180)
+					nq := norm.Q(cleaned)
+					if nq == "" {
+						continue
+					}
+					pq := PortraitQuote{
+						Text:   cleaned,
+						Ref:    mpq.Ref,
+						Day:    mpq.Day,
+						Source: mpq.Source,
+					}
+					if idx, dup := seenNorm[nq]; dup {
+						prev := cands[idx]
+						if mpq.Tier < prev.tier || (mpq.Tier == prev.tier && pq.Day > prev.quote.Day) {
+							cands[idx] = candQuote{tier: mpq.Tier, quote: pq, normQ: nq}
+						}
+						continue
+					}
+					seenNorm[nq] = len(cands)
+					cands = append(cands, candQuote{tier: mpq.Tier, quote: pq, normQ: nq})
+				}
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].tier != cands[j].tier {
+			return cands[i].tier < cands[j].tier
+		}
+		if cands[i].quote.Day != cands[j].quote.Day {
+			return cands[i].quote.Day > cands[j].quote.Day
+		}
+		if cands[i].quote.Ref != cands[j].quote.Ref {
+			return cands[i].quote.Ref < cands[j].quote.Ref
+		}
+		return cands[i].quote.Text < cands[j].quote.Text
+	})
+
+	// Pass 1: prefer diverse (source, ref) provenance; Pass 2: fill up to n in recency order.
+	out := make([]PortraitQuote, 0, min(n, len(cands)))
+	usedIdx := make([]bool, len(cands))
+	seenSrcRef := map[string]bool{}
+	for i, c := range cands {
+		if len(out) >= n {
+			break
+		}
+		sr := c.quote.Source + "|" + c.quote.Ref
+		if sr != "|" && seenSrcRef[sr] {
+			continue
+		}
+		if sr != "|" {
+			seenSrcRef[sr] = true
+		}
+		usedIdx[i] = true
+		out = append(out, c.quote)
+	}
+	for i, c := range cands {
+		if len(out) >= n {
+			break
+		}
+		if usedIdx[i] {
+			continue
+		}
+		out = append(out, c.quote)
+	}
+	return out
+}
+
 func claimFromEntry(st *store.State, e *entry.Entry, lang string) (PortraitClaim, int, int, bool) {
+	return claimFromEntryWithOrigin(st, e, lang, false)
+}
+
+func claimFromEntryWithOrigin(st *store.State, e *entry.Entry, lang string, preserveOrigin bool) (PortraitClaim, int, int, bool) {
 	if e == nil || !e.Live() {
 		return PortraitClaim{}, 0, 0, false
 	}
@@ -478,7 +1145,7 @@ func claimFromEntry(st *store.State, e *entry.Entry, lang string) (PortraitClaim
 		return PortraitClaim{}, 0, 0, false
 	}
 
-	// Determine Status, SourceKind, Confidence, Priority according to v0.5 §4.3.
+	// Determine Status, SourceKind, Confidence, and Priority from entry provenance.
 	directSelf := hasDirectSelfStatement(e)
 	isSeedHyp := e.Origin == entry.Seed && strings.EqualFold(strings.TrimSpace(e.TrustLevel), entry.SeedTrustHypothesis)
 	isSeedConf := e.Origin == entry.Seed && !isSeedHyp
@@ -519,7 +1186,7 @@ func claimFromEntry(st *store.State, e *entry.Entry, lang string) (PortraitClaim
 		sourceKind = SourceSelfStatement
 		confidence = ConfidenceHigh
 	case directSelf && !e.Inferred:
-		// Key v0.5 rule (§4.3): a single high-confidence direct self-statement (AuthDirectSelfStatement)
+		// Key v0.5 rule: a single high-confidence direct self-statement (AuthDirectSelfStatement)
 		// is NOT killed by entry.IsUnreliableOneOff; it enters "proposed" awaiting 1-click confirmation
 		// unless corroborated across >=2 sightings/days or explicitly marked durable / SelfFact.
 		days := distinctDaysOf(e)
@@ -566,21 +1233,8 @@ func claimFromEntry(st *store.State, e *entry.Entry, lang string) (PortraitClaim
 		return PortraitClaim{}, 0, 0, false
 	}
 
-	// Build quotes for provenance expansion.
-	var quotes []PortraitQuote
-	for i := len(e.Evidence) - 1; i >= 0 && len(quotes) < MaxQuotesPerClaim; i-- {
-		ev := e.Evidence[i]
-		q := strings.TrimSpace(ev.Quote)
-		if q == "" {
-			continue
-		}
-		quotes = append(quotes, PortraitQuote{
-			Text:   clipRunes(cleanLine(q), 180),
-			Ref:    ev.Ref,
-			Day:    ev.Day,
-			Source: ev.Source,
-		})
-	}
+	// Build quotes for provenance expansion, penetrating class/abstract Members.
+	quotes := hydrateQuotesForClaim(st, []string{e.ID}, MaxQuotesPerClaim)
 
 	updated := e.Last
 	if updated == "" {
@@ -602,8 +1256,9 @@ func claimFromEntry(st *store.State, e *entry.Entry, lang string) (PortraitClaim
 		Quotes:          quotes,
 		UserEdit:        e.User,
 		UpdatedAt:       updated,
+		LedgerRef:       strings.TrimSpace(e.LedgerRef),
 	}
-	enforceClaimInvariants(&cl, spec)
+	enforceClaimInvariantsWithOrigin(&cl, spec, preserveOrigin)
 	weight := max(e.Count, 1)*10 + len(e.Kinds)*5
 	if e.Pinned {
 		weight += 500
@@ -611,7 +1266,11 @@ func claimFromEntry(st *store.State, e *entry.Entry, lang string) (PortraitClaim
 	return cl, priority, weight, true
 }
 
-func claimFromLedgerItem(lr entry.ResidentLedgerItem, lang string) (PortraitClaim, int, int, bool) {
+func claimFromLedgerItem(st *store.State, lr entry.ResidentLedgerItem, lang string) (PortraitClaim, int, int, bool) {
+	return claimFromLedgerItemWithOrigin(st, lr, lang, false)
+}
+
+func claimFromLedgerItemWithOrigin(st *store.State, lr entry.ResidentLedgerItem, lang string, preserveOrigin bool) (PortraitClaim, int, int, bool) {
 	if lr.Status == entry.LedgerStatusDemoted || lr.Status == entry.LedgerStatusRetired {
 		return PortraitClaim{}, 0, 0, false
 	}
@@ -650,6 +1309,7 @@ func claimFromLedgerItem(lr entry.ResidentLedgerItem, lang string) (PortraitClai
 	if lr.ID != "" && !slices.Contains(evIDs, lr.ID) {
 		evIDs = append([]string{lr.ID}, evIDs...)
 	}
+	quotes := hydrateQuotesForClaim(st, evIDs, MaxQuotesPerClaim)
 	cl := PortraitClaim{
 		ID:              ClaimID(dim, text),
 		Dimension:       dim,
@@ -660,13 +1320,18 @@ func claimFromLedgerItem(lr entry.ResidentLedgerItem, lang string) (PortraitClai
 		GuardrailExempt: dim == entry.PortraitDimGuardrails,
 		EvidenceIDs:     evIDs,
 		Subjects:        slices.Clone(lr.Subjects),
+		Quotes:          quotes,
 		UpdatedAt:       lr.LastEvidenceAt,
+		LedgerRef:       strings.TrimSpace(lr.ID),
+	}
+	if preserveOrigin && dim == entry.PortraitDimGuardrails {
+		cl.OriginSpace = lr.OriginSpace // on only: a guardrail keeps the space it was said in
 	}
 	if lr.UserEdited {
 		cl.SourceKind = SourceUserEdited
 		cl.UserEdit = &entry.UserEdit{Text: text, At: lr.LastEvidenceAt}
 	}
-	enforceClaimInvariants(&cl, spec)
+	enforceClaimInvariantsWithOrigin(&cl, spec, preserveOrigin)
 	weight := max(lr.EvidenceCount, 1)*10 + lr.ViolationCount*15
 	if lr.Status == entry.LedgerStatusHard {
 		weight += 200
@@ -806,16 +1471,18 @@ func buildSectionSummary(sec *DimensionSection, zh bool) string {
 	return strings.Join(parts, "; ") + "."
 }
 
-// buildDeterministicBioOverview builds a 3–5 sentence "who I am" overview strictly from confirmed claims
-// in the 5 general dimensions (never sensitive dimensions, never proposed/rejected claims, never ops/collab rules).
-func buildDeterministicBioOverview(p *Portrait, zh bool) string {
+// buildDeterministicBio builds a 3–5 sentence "who I am" overview and sentence-level claim bindings strictly from
+// confirmed claims in the 5 general dimensions (never sensitive dims, proposed/rejected claims, or ops/collab rules).
+func buildDeterministicBio(p *Portrait, zh bool) (string, []BioSentence) {
 	var sentences []string
+	var bound []BioSentence
 	for _, dim := range GeneralDims {
 		sec, ok := p.Section(dim)
 		if !ok {
 			continue
 		}
 		var picked []string
+		var pickedIDs []string
 		for _, cl := range sec.Claims {
 			if cl.Status != entry.PortraitStatusConfirmed || len(cl.Categories) > 0 {
 				continue
@@ -825,6 +1492,9 @@ func buildDeterministicBioOverview(p *Portrait, zh bool) string {
 				continue
 			}
 			picked = append(picked, txt)
+			if cl.ID != "" {
+				pickedIDs = append(pickedIDs, cl.ID)
+			}
 			if len(picked) >= 2 {
 				break
 			}
@@ -832,31 +1502,51 @@ func buildDeterministicBioOverview(p *Portrait, zh bool) string {
 		if len(picked) == 0 {
 			continue
 		}
+		var sent string
 		if zh {
-			sentences = append(sentences, strings.Join(picked, "，")+"。")
+			sent = strings.Join(picked, "，") + "。"
 		} else {
-			sentences = append(sentences, strings.Join(picked, "; ")+".")
+			sent = strings.Join(picked, "; ") + "."
 		}
+		sentences = append(sentences, sent)
+		bound = append(bound, BioSentence{Text: sent, ClaimIDs: pickedIDs})
 		if len(sentences) >= 5 {
 			break
 		}
 	}
 	if len(sentences) == 0 {
-		return ""
+		return "", nil
 	}
 	if zh {
-		return strings.Join(sentences, "")
+		return strings.Join(sentences, ""), bound
 	}
-	return strings.Join(sentences, " ")
+	return strings.Join(sentences, " "), bound
 }
 
-func computeBasisHash(lang string, claims []PortraitClaim) string {
+// buildDeterministicBioOverview retains the text-only helper for callers needing only the concatenated overview.
+func buildDeterministicBioOverview(p *Portrait, zh bool) string {
+	ov, _ := buildDeterministicBio(p, zh)
+	return ov
+}
+
+func computeBasisHash(lang string, claims []PortraitClaim, tombstones []entry.LineageTombstone) string {
 	sorted := slices.Clone(claims)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
 	h := sha1.New()
 	fmt.Fprintf(h, "v%d|%s\n", CurrentVersion, lang)
 	for _, cl := range sorted {
 		fmt.Fprintf(h, "%s|%s|%s|%v|%s|%s\n", cl.ID, cl.Dimension, cl.Status, cl.GuardrailExempt, strings.Join(cl.Categories, ","), cl.Shown())
+	}
+	if len(tombstones) > 0 {
+		tsKeys := make([]string, 0, len(tombstones))
+		for _, ts := range tombstones {
+			c := canonicalTombstone(ts)
+			tsKeys = append(tsKeys, fmt.Sprintf("ts:%s|%s|%s", c.LedgerRef, strings.Join(c.EvidenceIDs, ","), c.TextFingerprint))
+		}
+		sort.Strings(tsKeys)
+		for _, k := range tsKeys {
+			fmt.Fprintln(h, k)
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -882,4 +1572,11 @@ func clipRunes(s string, n int) string {
 	}
 	r := []rune(s)
 	return string(r[:n]) + "…"
+}
+
+// EntryMayClaim reports whether a portrait build in lang would take a claim from e: the cold tier keeps such entries
+// hot, so a portrait refreshed from the hot tier alone sees every claim the full state would give it.
+func EntryMayClaim(st *store.State, e *entry.Entry, lang string) bool {
+	_, _, _, ok := claimFromEntry(st, e, lang)
+	return ok
 }

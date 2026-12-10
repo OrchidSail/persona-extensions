@@ -24,11 +24,15 @@ func (a *app) v4Opens(open string) bool {
 	return open == "onboarding" || open == "k2" || open == "profile" || open == "overview" ||
 		open == "portrait" || strings.HasPrefix(open, "pt:") ||
 		open == "ledger" || strings.HasPrefix(open, "lr:") ||
+		isRulebookOpen(open) ||
 		open == "people:manage" ||
 		strings.HasPrefix(open, "ovr:") || strings.HasPrefix(open, "e:") || strings.HasPrefix(open, "card:") || strings.HasPrefix(open, "types:")
 }
 
-func (a *app) v4Open(t tr, s page) *wire.View {
+func (a *app) v4Open(ctx context.Context, t tr, s page) *wire.View {
+	if isRulebookOpen(s.Open) {
+		return a.rulebookOpenView(ctx, t, s)
+	}
 	st, done := a.read()
 	defer done()
 	switch {
@@ -43,7 +47,7 @@ func (a *app) v4Open(t tr, s page) *wire.View {
 	case strings.HasPrefix(s.Open, "pt:"):
 		return a.portraitClaimPage(t, st, strings.TrimPrefix(s.Open, "pt:"))
 	case s.Open == "ledger":
-		return a.ledgerPage(t, st)
+		return a.ledgerPageCtx(ctx, t, st)
 	case strings.HasPrefix(s.Open, "lr:"):
 		return a.ledgerRulePage(t, st, strings.TrimPrefix(s.Open, "lr:"))
 	case s.Open == "people:manage":
@@ -92,7 +96,7 @@ func (a *app) v4List(ctx context.Context, t tr, s page) *wire.View {
 		names := map[string][2]string{"rules": {"规矩", "Rules"}, "judgement": {"思路", "Patterns"}, "memory": {"记忆", "Memory"},
 			"fact": {"事实", "Facts"}, "knowledge": {"知识与做法", "Knowledge and practices"}, "graph": {"图谱", "Graph"}}
 		for _, tab := range legacyTabs {
-			if tab == "graph" && !a.c.Cfg.Graph {
+			if tab == "graph" && !a.cfg().Graph {
 				continue
 			}
 			n := names[tab]

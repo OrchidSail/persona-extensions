@@ -1,6 +1,6 @@
 package main
 
-// v0.5 four-phase dry-runnable, idempotent, byte-exact rollback migration (design §8):
+// v0.5 four-phase dry-runnable, idempotent, byte-exact rollback migration:
 //
 //	enkeep-memory migrate-v05 -state <dir> [-seed <seed.json>] [-dry] [-apply] [-rollback <backup-ts>] [-skip-llm]
 //
@@ -177,6 +177,7 @@ func migrateV05Cmd(args []string) error {
 	if strings.TrimSpace(*dir) == "" {
 		return fmt.Errorf("-state is required")
 	}
+	installOpsTerms(*dir)
 	if *rollbackTS != "" {
 		if *dry || *apply {
 			return fmt.Errorf("-rollback cannot be combined with -dry or -apply")
@@ -584,7 +585,7 @@ func RunMigrateV05Phase1(st *store.State, today string, focusLimit int) MigrateV
 			if ev.Authority == "" {
 				switch cls {
 				case entry.SessionDirectHuman:
-					if !ev.Reported && (ev.Who == entry.WhoSelf || ev.Role == voice.RoleUser || ev.Role == "") && relay.Classify(ev.Quote) == relay.None {
+					if !ev.Reported && (ev.Who == entry.WhoSelf || ev.Role == voice.RoleUser || ev.Role == "") && relay.Classify(st.QuoteOf(*ev)) == relay.None {
 						if (e.Facet == entry.Interaction || e.Facet == entry.Tools) && strings.EqualFold(e.Type, "correction") {
 							ev.Authority = entry.AuthDirectSelfCorrection
 						} else {
@@ -670,7 +671,7 @@ func RunMigrateV05Phase1(st *store.State, today string, focusLimit int) MigrateV
 		}
 	}
 
-	// 5. Expire legacy stale person_fact proposals (retired by v0.5 §5.2).
+	// 5. Expire legacy stale person_fact proposals (retired in v0.5).
 	for _, p := range st.Proposals {
 		if p == nil || p.Kind != "person_fact" {
 			continue
@@ -915,7 +916,7 @@ func runMigrateV05Phase3(
 	}
 
 	// 3.3 Compute Focus people dual-channel summaries.
-	pp := exportPersonPortraitsFromState(st, today, focusLimit, opts.Lang, true)
+	pp := exportPersonPortraitsFromStateWithClaims(st, today, focusLimit, opts.Lang, true, sharedClaimsInput{}, nil)
 	rep.FocusExported = len(pp)
 	for i, p := range pp {
 		if i >= 10 {

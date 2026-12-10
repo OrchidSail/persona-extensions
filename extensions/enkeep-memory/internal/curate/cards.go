@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/people"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	srcs "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -47,7 +48,8 @@ const (
 	cardActions              = 40 // a person's actions per call: the best evidenced and newest first; the rest wait
 	cardCallsPerRun          = 60 // people per weekly pass: in the Focus Roster's order; the rest the next week
 	cardMaxTokens            = 6000
-	cardPortraitSummaryMinEl = 3 // minimum live entries/lines on a Focus contact before generating PortraitSummary
+	cardCommitEvery          = 10 // commit state + checkpoint every 10 people during S10_weekly_people
+	cardPortraitSummaryMinEl = 3  // minimum live entries/lines on a Focus contact before generating PortraitSummary
 	rhythmCursor             = "people/rhythm"
 )
 
@@ -219,7 +221,7 @@ func (c *Curator) RunCards(ctx context.Context, m model.Model, today string, run
 	}
 	calls := 0
 	seen := map[string]bool{}
-	for _, ct := range people.FocusRoster(s.Contacts, c.Cfg.FocusLimit(), today) {
+	for _, ct := range people.FocusRoster(s.Contacts, c.Config().FocusLimit(), today) {
 		key := people.Key(s.PersonMerges, ct.Person)
 		if seen[key] {
 			continue
@@ -256,8 +258,8 @@ func (c *Curator) RunCards(ctx context.Context, m model.Model, today string, run
 	}
 }
 
-// cardCall folds one group's actions into its card with one call (halves on a refusal).
-func (c *Curator) cardCall(ctx context.Context, m model.Model, key string, persons []string, items []*entry.Entry, today string, run *store.Run) error {
+// buildCardRequestLocked snapshots a person's card inputs under c.St.Lock().
+func (c *Curator) buildCardRequestLocked(key string, persons []string, items []*entry.Entry, today string) (body string, lineIDs, itemIDs map[string]string) {
 	s := c.St.S
 	inferred := entry.On(s.Switches, entry.K15Inferred)
 	in := cardInput{Language: c.language(), InferredAllowed: inferred, Lines: []cardLineIn{}, Items: []cardItem{},
@@ -266,6 +268,7 @@ func (c *Curator) cardCall(ctx context.Context, m model.Model, key string, perso
 	if in.Deleted == nil {
 		in.Deleted = []string{}
 	}
+	// Internal card curation pass reads the full unfiltered state (not an exit).
 	card := people.BuildCard(c.cardInput(today), key)
 	existingLines := cardLines(s, persons)
 	if ct := card.Contact; ct != nil {
@@ -279,7 +282,7 @@ func (c *Curator) cardCall(ctx context.Context, m model.Model, key string, perso
 	} else {
 		in.Person = cardPerson{Focus: true, LiveCount: len(existingLines) + len(items)}
 	}
-	lineIDs := map[string]string{}
+	lineIDs = map[string]string{}
 	for i, e := range existingLines {
 		id := fmt.Sprintf("L%d", i+1)
 		lineIDs[id] = e.ID
@@ -289,7 +292,7 @@ func (c *Curator) cardCall(ctx context.Context, m model.Model, key string, perso
 		}
 		in.Lines = append(in.Lines, cardLineIn{ID: id, Part: part, Dim: e.Type, Text: e.Shown(), Evidence: e.Count, UserEdited: e.User != nil})
 	}
-	itemIDs := map[string]string{}
+	itemIDs = map[string]string{}
 	for i, a := range items {
 		id := fmt.Sprintf("a%d", i+1)
 		itemIDs[id] = a.ID
@@ -316,15 +319,30 @@ func (c *Curator) cardCall(ctx context.Context, m model.Model, key string, perso
 			part = entry.PartFact
 		}
 		in.Items = append(in.Items, cardItem{ID: id, Part: part, Dim: a.Type, Text: a.Text, Day: a.First, By: by,
-			Reported: reported, ReportedBy: strings.Join(reporters, "、"), Quotes: quotesOf(a, 2)})
+			Reported: reported, ReportedBy: strings.Join(reporters, "、"), Quotes: quotesOf(s, a, 2)})
 	}
-	body, _ := json.Marshal(in)
-	resp, err := m.Complete(ctx, model.Request{Step: "cards", Tier: model.Small, System: cardsPrompt, User: string(body),
+	raw, _ := json.Marshal(in)
+	return string(raw), lineIDs, itemIDs
+}
+
+// cardCall folds one group's actions into its card with one call (halves on a refusal).
+func (c *Curator) cardCall(ctx context.Context, m model.Model, key string, persons []string, items []*entry.Entry, today string, run *store.Run) error {
+	body, lineIDs, itemIDs := c.buildCardRequestLocked(key, persons, items, today)
+	resp, err := m.Complete(ctx, model.Request{Step: "cards", Tier: model.Small, System: cardsPrompt, User: body,
 		MaxTokens: cardMaxTokens, Schema: cardsSchema})
-	if errors.Is(err, model.ErrRefused) {
-		run.Counts["cards_refused"]++
+	if cause, ok := model.SplitCauseOf(err); ok {
+		if cause == model.SplitCauseRefused {
+			run.Counts["cards_refused"]++
+		} else {
+			run.Counts["cards_unreadable"]++
+		}
 		if len(items) == 1 {
-			c.standalone(items[0], "refused", run)
+			if cause == model.SplitCauseRefused {
+				c.standalone(items[0], cause, run)
+			} else {
+				run.Counts["cards_unreadable_pending"]++
+				c.logf("cards %s %s: single item unreadable, left pending for next pass", key, items[0].ID)
+			}
 			return nil
 		}
 		half := len(items) / 2
@@ -342,6 +360,177 @@ func (c *Curator) cardCall(ctx context.Context, m model.Model, key string, perso
 		return fmt.Errorf("card answer: %w", err)
 	}
 	c.applyCard(key, persons, out, lineIDs, itemIDs, today, run)
+	return nil
+}
+
+// cardCallUnlocked runs cardCall without holding c.St.Lock() across m.Complete.
+func (c *Curator) cardCallUnlocked(ctx context.Context, m model.Model, key string, persons []string, itemIDs []string, today string, run *store.Run) error {
+	c.St.Lock()
+	var live []*entry.Entry
+	liveIDs := make([]string, 0, len(itemIDs))
+	for _, id := range itemIDs {
+		if e := c.St.S.Entries[id]; e != nil && e.Live() && e.Parent == "" {
+			live = append(live, e)
+			liveIDs = append(liveIDs, id)
+		}
+	}
+	if len(live) == 0 {
+		c.St.Unlock()
+		return nil
+	}
+	body, lineMap, itemMap := c.buildCardRequestLocked(key, persons, live, today)
+	c.St.Unlock()
+
+	resp, err := m.Complete(ctx, model.Request{Step: "cards", Tier: model.Small, System: cardsPrompt, User: body,
+		MaxTokens: cardMaxTokens, Schema: cardsSchema})
+	if cause, ok := model.SplitCauseOf(err); ok {
+		c.St.Lock()
+		if cause == model.SplitCauseRefused {
+			run.Counts["cards_refused"]++
+		} else {
+			run.Counts["cards_unreadable"]++
+		}
+		if len(liveIDs) == 1 {
+			if cause == model.SplitCauseRefused {
+				c.St.BeginEventBatch()
+				if e := c.St.S.Entries[liveIDs[0]]; e != nil && e.Live() {
+					c.standalone(e, cause, run)
+				}
+				_ = c.St.EndEventBatch()
+			} else {
+				run.Counts["cards_unreadable_pending"]++
+				c.logf("cards %s %s: single item unreadable, left pending for next pass", key, liveIDs[0])
+			}
+			c.St.Unlock()
+			return nil
+		}
+		c.St.Unlock()
+		half := len(liveIDs) / 2
+		if err := c.cardCallUnlocked(ctx, m, key, persons, liveIDs[:half], today, run); err != nil {
+			return err
+		}
+		return c.cardCallUnlocked(ctx, m, key, persons, liveIDs[half:], today, run)
+	}
+	if err != nil {
+		return err
+	}
+	var out cardOutput
+	if err := json.Unmarshal([]byte(extractJSON(resp.Text)), &out); err != nil {
+		c.St.Lock()
+		run.Counts["cards_calls"]++
+		c.St.Unlock()
+		return fmt.Errorf("card answer: %w", err)
+	}
+	c.St.Lock()
+	defer c.St.Unlock()
+	c.St.BeginEventBatch()
+	defer func() { _ = c.St.EndEventBatch() }()
+	run.Counts["cards_calls"]++
+	c.applyCard(key, persons, out, lineMap, itemMap, today, run)
+	return nil
+}
+
+// runCardsUnlocked executes the weekly Focus Roster card pass without holding c.St.Lock() during m.Complete,
+// persisting checkpoint progress every cardCommitEvery people and honoring pause_background between people.
+func (c *Curator) runCardsUnlocked(ctx context.Context, m model.Model, today string, run *store.Run, w *weeklyRunner) error {
+	if m == nil {
+		return nil
+	}
+	var cp *WeeklyCheckpoint
+	if w != nil {
+		cp = w.cp
+	}
+	type cardGroup struct {
+		key     string
+		persons []string
+	}
+	c.St.Lock()
+	s := c.St.S
+	seen := map[string]bool{}
+	var groups []cardGroup
+	for _, ct := range people.FocusRoster(s.Contacts, c.Config().FocusLimit(), today) {
+		key := people.Key(s.PersonMerges, ct.Person)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if cp != nil && cp.HasPeoplePerson(key) {
+			continue
+		}
+		persons, _ := people.Group(s.PersonMerges, ct.Person)
+		groups = append(groups, cardGroup{key: key, persons: persons})
+	}
+	c.St.Unlock()
+
+	calls := 0
+	sinceCommit := 0
+	for idx, g := range groups {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if w != nil && !w.dry && c.BackgroundPaused() {
+			return ErrBackgroundPaused
+		}
+		c.St.Lock()
+		items := cardItems(c.St.S, g.persons)
+		if len(items) == 0 {
+			if cp != nil {
+				cp.AddPeoplePerson(g.key)
+			}
+			c.St.Unlock()
+			continue
+		}
+		if calls >= cardCallsPerRun {
+			run.Counts["cards_waiting"]++
+			c.St.Unlock()
+			continue
+		}
+		calls++
+		if len(items) > cardActions {
+			run.Counts["cards_actions_waiting"] += len(items) - cardActions
+			items = items[:cardActions]
+		}
+		ids := make([]string, len(items))
+		for i, it := range items {
+			ids[i] = it.ID
+		}
+		c.St.Unlock()
+
+		err := c.cardCallUnlocked(ctx, m, g.key, g.persons, ids, today, run)
+
+		c.St.Lock()
+		stopUnavailable := false
+		switch {
+		case errors.Is(err, model.ErrUnavailable):
+			run.Notes = append(run.Notes, "画像卡：模型不可用，留到下次整理")
+			stopUnavailable = true
+		case err != nil:
+			run.Notes = append(run.Notes, fmt.Sprintf("画像卡（%s）：%v", g.key, err))
+			run.Counts["cards_errors"]++
+		default:
+			run.Counts["cards_people"]++
+			if cp != nil {
+				cp.AddPeoplePerson(g.key)
+			}
+			sinceCommit++
+		}
+		var commitErr error
+		if w != nil && sinceCommit >= cardCommitEvery {
+			w.cp.Stage = StageS10WeeklyPeople
+			commitErr = w.commitLocked(false)
+			sinceCommit = 0
+		}
+		c.St.Unlock()
+		if w != nil {
+			w.setProgress(StageS10WeeklyPeople, idx+1, len(groups), g.key)
+		}
+		if commitErr != nil {
+			return weeklyCommitError{err: commitErr}
+		}
+		if stopUnavailable {
+			return nil
+		}
+	}
 	return nil
 }
 
@@ -443,11 +632,15 @@ func (c *Curator) applyCard(key string, persons []string, out cardOutput, lineID
 				Flags:  []string{people.FlagCard, flagNoAutoMerge}}, run.ID)
 			run.Counts["cards_lines_new"]++
 		} else if text != "" && text != line.Text && !userTouched(line) && !line.Deleted && !cardTombstoned(s, persons, text) {
-			line.Text, line.Updated = text, c.stamp()
+			line = c.mutateEntryPtr(line)
+			now := c.stamp()
+			line.Text, line.Updated = text, now
+			patch := &entry.EventPatch{Text: entry.StrPtr(text)}
 			if d := strings.TrimSpace(ol.Dim); d != "" && line.Type == "" {
 				line.Type = d
+				patch.Type = entry.StrPtr(d)
 			}
-			c.commit(entry.EvFile, line, "", "card reworded", run.ID)
+			c.commitPatchAt(entry.EvFile, line, "", "card reworded", run.ID, now, patch)
 			run.Counts["cards_lines_reworded"]++
 		}
 		if ol.Key != "" {
@@ -458,14 +651,24 @@ func (c *Curator) applyCard(key string, persons []string, out cardOutput, lineID
 				run.Counts["cards_filed"]++
 			}
 		}
-		if line.Deleted {
+		line = s.Entries[line.ID]
+		if line == nil || line.Deleted {
 			continue // filed into a line the user deleted: dropped with it
 		}
-		c.cardDerive(line)
+		line = c.cardDerive(line)
 		if other := s.Entries[lineIDs[ol.ConflictsWith]]; other != nil && other.ID != line.ID {
+			line = c.mutateEntryPtr(line)
+			other = c.mutateEntryPtr(other)
 			line.Flags = appendFlag(line.Flags, people.FlagConflict+other.ID)
 			other.Flags = appendFlag(other.Flags, people.FlagConflict+line.ID)
-			c.commit(entry.EvFile, other, line.ID, "card conflict", run.ID)
+			c.commitPatch(entry.EvFile, line, other.ID, "card conflict", run.ID, &entry.EventPatch{
+				FlagsAdd:    []string{people.FlagConflict + other.ID},
+				KeepUpdated: true,
+			})
+			c.commitPatch(entry.EvFile, other, line.ID, "card conflict", run.ID, &entry.EventPatch{
+				FlagsAdd:    []string{people.FlagConflict + line.ID},
+				KeepUpdated: true,
+			})
 			run.Counts["cards_conflicts"]++
 		}
 		if other := s.Entries[lineIDs[ol.Ends]]; other != nil && other.ID != line.ID && line.Part == entry.PartFact && other.Part == entry.PartFact {
@@ -495,6 +698,7 @@ func (c *Curator) applyCard(key string, persons []string, out cardOutput, lineID
 		}
 		if ps == "" {
 			// Deterministic fallback for Focus contacts with >=3 live lines so portrait_summary stays populated.
+			// Internal card curation pass reads the full unfiltered state (exits filter at read/writeback).
 			rebuilt := people.BuildCard(c.cardInput(today), key)
 			ps = people.BuildPortraitSummary(rebuilt, c.language())
 		}
@@ -522,7 +726,7 @@ func keyOf(m map[string]string, v string) string {
 
 // cardDerive sets what a line takes from its members: resting only on others' words, a sensitive category, the
 // domain, and when it holds from.
-func (c *Curator) cardDerive(line *entry.Entry) {
+func (c *Curator) cardDerive(line *entry.Entry) *entry.Entry {
 	s := c.St.S
 	var ms []*entry.Entry
 	for _, id := range line.Members {
@@ -531,8 +735,9 @@ func (c *Curator) cardDerive(line *entry.Entry) {
 		}
 	}
 	if len(ms) == 0 {
-		return
+		return line
 	}
+	line = c.mutateEntryPtr(line)
 	persons, _ := people.Group(s.PersonMerges, line.Person)
 	allRep := true
 	for _, m := range ms {
@@ -545,18 +750,21 @@ func (c *Curator) cardDerive(line *entry.Entry) {
 	}
 	line.ReportedOnly = allRep
 	line.Domain = entry.Life
+	memberParties := make([]ScopeParty, 0, len(ms))
 	for _, m := range ms {
+		memberParties = append(memberParties, scopePartyOf(m))
 		line.MergeCategories(m)
 		if m.Domain != entry.Life {
 			line.Domain = entry.Work
 		}
-		for _, sc := range m.Scopes {
-			line.Scopes = unionScopes(line.Scopes, []entry.Scope{sc})
-		}
 	}
+	// cardDerive accumulates onto line's pre-merge scopes, so line itself is
+	// the first party and scopes + marker are computed together.
+	line.Scopes, line.ScopeDefaulted = accumulateScopesForMode(c.applicabilityMergeMode(), scopePartyOf(line), memberParties...)
 	if line.ValidFrom == "" {
 		line.ValidFrom = line.First
 	}
+	return line
 }
 
 // neverForCard are the card's evaluation and inferred lines and the user's words they rest on: a tip that repeats
@@ -571,7 +779,9 @@ func neverForCard(s *store.State, persons []string) []string {
 		if e.Part == entry.PartUserEval {
 			for _, ev := range e.Evidence {
 				if ev.Who == entry.WhoSelf {
-					out = append(out, ev.Quote)
+					if q := s.QuoteOf(ev); q != "" {
+						out = append(out, q)
+					}
 				}
 			}
 		}
@@ -579,7 +789,9 @@ func neverForCard(s *store.State, persons []string) []string {
 			if m := s.Entries[id]; m != nil && e.Part == entry.PartUserEval {
 				for _, ev := range m.Evidence {
 					if ev.Who == entry.WhoSelf {
-						out = append(out, ev.Quote)
+						if q := s.QuoteOf(ev); q != "" {
+							out = append(out, q)
+						}
 					}
 				}
 			}
@@ -632,9 +844,17 @@ func (c *Curator) cardAdvice(key string, persons []string, text string, run *sto
 			if userTouched(e) || e.Text == text {
 				return
 			}
-			e.Text, e.Members, e.Updated = text, lines, c.stamp()
-			recount(s, e)
-			c.commit(entry.EvFile, e, "", "card advice", run.ID)
+			e = c.mutateEntryPtr(e)
+			now := c.stamp()
+			e.Text, e.Members, e.Updated = text, lines, now
+			recountWithMode(s, e, c.applicabilityMergeMode())
+			p := &entry.EventPatch{Text: entry.StrPtr(text), Recount: true}
+			if len(lines) == 0 {
+				p.MembersClear = true
+			} else {
+				p.MembersSet = slices.Clone(lines)
+			}
+			c.commitPatchAt(entry.EvFile, e, "", "card advice", run.ID, now, p)
 			run.Counts["cards_advice_updated"]++
 			return
 		}
@@ -665,9 +885,17 @@ func (c *Curator) cardPortraitSummary(key string, persons []string, text string,
 			if userTouched(e) || e.Text == text {
 				return
 			}
-			e.Text, e.Members, e.Updated = text, lines, c.stamp()
-			recount(s, e)
-			c.commit(entry.EvFile, e, "", "card portrait summary", run.ID)
+			e = c.mutateEntryPtr(e)
+			now := c.stamp()
+			e.Text, e.Members, e.Updated = text, lines, now
+			recountWithMode(s, e, c.applicabilityMergeMode())
+			p := &entry.EventPatch{Text: entry.StrPtr(text), Recount: true}
+			if len(lines) == 0 {
+				p.MembersClear = true
+			} else {
+				p.MembersSet = slices.Clone(lines)
+			}
+			c.commitPatchAt(entry.EvFile, e, "", "card portrait summary", run.ID, now, p)
 			run.Counts["cards_portrait_summary_updated"]++
 			return
 		}
@@ -679,7 +907,7 @@ func (c *Curator) cardPortraitSummary(key string, persons []string, text string,
 		Impact: entry.Impact{Moment: "kb_lookup", Action: "summarize this person's portrait for private lookup", Object: key},
 		Flags:  []string{people.FlagCard, flagNoAutoMerge},
 	}, run.ID)
-	recount(s, e)
+	recountWithMode(s, e, c.applicabilityMergeMode())
 	run.Counts["cards_portrait_summary_new"]++
 }
 
@@ -726,9 +954,22 @@ func (c *Curator) cardOverall(key string, persons []string, o cardOverall, lineI
 			if userTouched(e) {
 				return
 			}
-			e.Text, e.Default, e.Members, e.Situations, e.Updated = a.Text, a.Default, a.Members, a.Situations, c.stamp()
-			recount(s, e)
-			c.commit(entry.EvFile, e, "", "card overall", run.ID)
+			e = c.mutateEntryPtr(e)
+			now := c.stamp()
+			e.Text, e.Default, e.Members, e.Situations, e.Updated = a.Text, a.Default, a.Members, a.Situations, now
+			recountWithMode(s, e, c.applicabilityMergeMode())
+			p := &entry.EventPatch{
+				Text:          entry.StrPtr(a.Text),
+				Default:       entry.StrPtr(a.Default),
+				SituationsSet: slices.Clone(a.Situations),
+				Recount:       true,
+			}
+			if len(a.Members) == 0 {
+				p.MembersClear = true
+			} else {
+				p.MembersSet = slices.Clone(a.Members)
+			}
+			c.commitPatchAt(entry.EvFile, e, "", "card overall", run.ID, now, p)
 			run.Counts["cards_overall_updated"]++
 			return
 		}
@@ -745,6 +986,7 @@ func (c *Curator) cardInput(today string) people.Input {
 	due, overdue := CommitmentsDue(s, today)
 	in := people.Input{Entries: s.Entries, Contacts: s.Contacts, Merges: s.PersonMerges, Switches: s.Switches, Rhythm: s.Rhythm,
 		Today: today, Names: func(p string) string { return c.personName(speaker.PersonID(p)) },
+		QuoteOf: s.QuoteOf, ColdForPerson: s.ColdEntriesForPerson, ColdEntryByID: s.ColdEntryByID,
 		Due: map[string]bool{}, Overdue: map[string]bool{}}
 	for _, e := range due {
 		in.Due[e.ID] = true
@@ -755,10 +997,41 @@ func (c *Curator) cardInput(today string) people.Input {
 	return in
 }
 
-// ExportPersonPortraits builds Stage-0 dual-channel PersonPortraitExport snapshots for the Focus Roster.
-// Call it with the store's lock held.
-func (c *Curator) ExportPersonPortraits(today string, focusLimit int) []entry.PersonPortraitExport {
-	return people.ExportPersonPortraits(c.cardInput(today), focusLimit, c.language())
+// cardInputWithClaims attaches the shared claims/synthesis filter source to
+// cardInput when claims_read=on, routing KB person-page writeback and outward
+// card/tip accessors through people.BuildCard's unified exitline.CheckSynthesisSources
+// gate. Under off and shadow it performs zero disk reads and returns (in, true).
+// On a corrupt or unreadable correction log under claims_read=on, it returns
+// (in, false) without applying a partial prefix so read-only accessors fall back
+// fail-closed to off while persistent KB writeback skips proposing unfiltered pages.
+func (c *Curator) cardInputWithClaims(today string, audit *people.ClaimsFilterAudit) (people.Input, bool) {
+	in := c.cardInput(today)
+	if c.Config().ClaimsReadMode() != ClaimsReadOn {
+		return in, true
+	}
+	s := c.St.S
+	var loaded []settle.ApplicabilityLogEvent
+	var corrIdx *settle.ApplicabilityCorrectionIndex
+	if strings.TrimSpace(c.St.Dir) != "" {
+		evs, issues, ok, lerr := store.LoadApplicabilityCorrectionsStrict(c.St.Dir)
+		if !ok {
+			cnt, stopped, reason := store.FormatApplicabilityLogIssues(issues, lerr)
+			c.logf("people cards: applicability-corrections.jsonl unreadable (issues=%d stopped=%t reason=%s); falling back to claims_read=off", cnt, stopped, reason)
+			return in, false
+		}
+		loaded = evs
+		corrIdx = settle.NewApplicabilityCorrectionIndex(evs)
+	}
+	src := BuildClaimsSource(s, ClaimsReadOn, loaded, corrIdx, true, nil, nil)
+	in.ClaimsSource = src
+	in.ClaimsBase = settle.ClaimsContext{
+		KnownProjects:    src.KnownProjects,
+		KnownProjectSet:  src.KnownProjectSet,
+		MainSpaceNames:   src.MainSpaceNames,
+		MainSpaceNameSet: src.MainSpaceNameSet,
+	}
+	in.ClaimsAudit = audit
+	return in, true
 }
 
 // SetPersonFocus promotes a contact into the Focus Roster (focus=true) or explicitly excludes it (focus=false).
@@ -767,17 +1040,18 @@ func (c *Curator) SetPersonFocus(person, name string, focus bool) error {
 	if speaker.PersonID(person) == "" {
 		return fmt.Errorf("not a person: %s", person)
 	}
+	contacts := c.St.MutateContacts()
 	if focus {
-		people.SetFocus(c.St.S.Contacts, person, name, c.today())
+		people.SetFocus(contacts, person, name, c.today())
 	} else {
-		people.ExcludeFocus(c.St.S.Contacts, person, name, c.today())
+		people.ExcludeFocus(contacts, person, name, c.today())
 	}
 	tier := entry.PortraitTierExcluded
 	if focus {
 		tier = entry.PortraitTierFocus
 	}
 	data, _ := json.Marshal(map[string]string{"person": person, "portrait_tier": tier})
-	c.event(entry.Event{At: c.stamp(), Kind: entry.EvUser, Entry: person, Detail: "person_focus", Data: data})
+	c.event(entry.Event{V: entry.EventVersionV2, At: c.stamp(), Kind: entry.EvUser, Entry: person, Detail: "person_focus", Patch: json.RawMessage(data)})
 	return nil
 }
 
@@ -790,11 +1064,12 @@ func (c *Curator) BindPersonAlias(person, alias string) error {
 	if c.St.S.Contacts[person] == nil {
 		return fmt.Errorf("unknown contact: %s", person)
 	}
-	if !people.AddAlias(c.St.S.Contacts, person, alias) {
+	contacts := c.St.MutateContacts()
+	if !people.AddAlias(contacts, person, alias) {
 		return nil
 	}
 	data, _ := json.Marshal(map[string]string{"person": person, "alias": people.CanonicalName(alias)})
-	c.event(entry.Event{At: c.stamp(), Kind: entry.EvUser, Entry: person, Detail: "person_alias", Data: data})
+	c.event(entry.Event{V: entry.EventVersionV2, At: c.stamp(), Kind: entry.EvUser, Entry: person, Detail: "person_alias", Patch: json.RawMessage(data)})
 	return nil
 }
 
@@ -806,11 +1081,12 @@ func (c *Curator) RemovePersonAlias(person, alias string) error {
 	if c.St.S.Contacts[person] == nil {
 		return fmt.Errorf("unknown contact: %s", person)
 	}
-	if !people.RemoveAlias(c.St.S.Contacts, person, alias) {
+	contacts := c.St.MutateContacts()
+	if !people.RemoveAlias(contacts, person, alias) {
 		return nil
 	}
 	data, _ := json.Marshal(map[string]string{"person": person, "alias": people.CanonicalName(alias)})
-	c.event(entry.Event{At: c.stamp(), Kind: entry.EvUser, Entry: person, Detail: "person_alias_remove", Data: data})
+	c.event(entry.Event{V: entry.EventVersionV2, At: c.stamp(), Kind: entry.EvUser, Entry: person, Detail: "person_alias_remove", Patch: json.RawMessage(data)})
 	return nil
 }
 
@@ -819,6 +1095,8 @@ func (c *Curator) RemovePersonAlias(person, alias string) error {
 // Call without holding the store lock.
 func (c *Curator) SyncPeopleProfiles(ctx context.Context, today, runID string) (proposed, applied int, err error) {
 	c.CheckProfileCapability(ctx)
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
 	c.St.Lock()
 	defer c.St.Unlock()
 	if strings.TrimSpace(today) == "" {
@@ -827,7 +1105,7 @@ func (c *Curator) SyncPeopleProfiles(ctx context.Context, today, runID string) (
 	if strings.TrimSpace(runID) == "" {
 		runID = fmt.Sprintf("people-sync-%s-%d", today, c.now().Unix())
 	}
-	people.RefreshFocusTiers(c.St.S.Contacts, c.Cfg.FocusLimit(), today)
+	people.RefreshFocusTiers(c.St.MutateContacts(), c.Config().FocusLimit(), today)
 	run := &store.Run{ID: runID, Kind: "people_sync", Period: today, Started: c.stamp(), Counts: map[string]int{}}
 	c.proposePeople(ctx, today, run)
 	proposed = run.Counts["proposal_person_card"]
@@ -840,23 +1118,27 @@ func (c *Curator) SyncPeopleProfiles(ctx context.Context, today, runID string) (
 // CreateLocalPerson creates a plugin-local Focus contact (LocalOnly=true) for someone not yet in the KB.
 // Call it with the store's lock held.
 func (c *Curator) CreateLocalPerson(name string, aliases []string) (string, error) {
-	ct := people.CreateLocalContact(c.St.S.Contacts, "", name, aliases, c.today())
+	ct := people.CreateLocalContact(c.St.MutateContacts(), "", name, aliases, c.today())
 	if ct == nil {
 		return "", errors.New("person name is required")
 	}
 	data, _ := json.Marshal(map[string]any{"person": ct.Person, "name": ct.Name, "aliases": ct.Aliases})
-	c.event(entry.Event{At: c.stamp(), Kind: entry.EvUser, Entry: ct.Person, Detail: "person_create_local", Data: data})
+	c.event(entry.Event{V: entry.EventVersionV2, At: c.stamp(), Kind: entry.EvUser, Entry: ct.Person, Detail: "person_create_local", Patch: json.RawMessage(data)})
 	return ct.Person, nil
 }
 
 // PersonCards lists the cards in the intersection list's order, merged groups once. Call it with the store's lock
 // held.
-func (c *Curator) PersonCards(today string) []people.Summary { return people.List(c.cardInput(today)) }
+func (c *Curator) PersonCards(today string) []people.Summary {
+	in, _ := c.cardInputWithClaims(today, nil)
+	return people.List(in)
+}
 
 // PersonCard is one person's card (the merged group's when they are in one): the five parts, the counts and the
 // tip for the inbox, kept apart from the evaluation and inferred lines. Call it with the store's lock held.
 func (c *Curator) PersonCard(person, today string) *people.Card {
-	return people.BuildCard(c.cardInput(today), person)
+	in, _ := c.cardInputWithClaims(today, nil)
+	return people.BuildCard(in, person)
 }
 
 // PersonTip is the tip on how to communicate with a person, for the inbox exit (E): no evaluation, no quote, empty
@@ -866,7 +1148,8 @@ func (c *Curator) PersonTip(person string) string {
 	if !entry.On(s.Switches, entry.K14People) || !entry.On(s.Switches, entry.K15Inferred) {
 		return ""
 	}
-	return people.BuildCard(c.cardInput(c.today()), person).Advice
+	in, _ := c.cardInputWithClaims(c.today(), nil)
+	return people.BuildCard(in, person).Advice
 }
 
 // SetContact is the user adding a person to the intersection list or taking one off (people.Added, people.Removed,
@@ -878,9 +1161,9 @@ func (c *Curator) SetContact(person, name, choice string) error {
 	if choice != people.Added && choice != people.Removed && choice != "" {
 		return fmt.Errorf("unknown choice %q", choice)
 	}
-	people.Set(c.St.S.Contacts, person, name, choice, c.today())
+	people.Set(c.St.MutateContacts(), person, name, choice, c.today())
 	data, _ := json.Marshal(map[string]string{"person": person, "choice": choice})
-	c.event(entry.Event{At: c.stamp(), Kind: entry.EvUser, Entry: person, Detail: "contact", Data: data})
+	c.event(entry.Event{V: entry.EventVersionV2, At: c.stamp(), Kind: entry.EvUser, Entry: person, Detail: "contact", Patch: json.RawMessage(data)})
 	return nil
 }
 
@@ -910,7 +1193,7 @@ func (c *Curator) MergePeople(persons []string, name string) (string, error) {
 	id := "M-" + hash(append([]string{c.stamp()}, ps...)...)[:8]
 	s.PersonMerges = append(s.PersonMerges, entry.PersonMerge{ID: id, Persons: ps, Name: strings.TrimSpace(name), At: c.stamp()})
 	data, _ := json.Marshal(ps)
-	c.event(entry.Event{At: c.stamp(), Kind: entry.EvUser, Entry: id, Detail: "person_merge", Data: data})
+	c.event(entry.Event{V: entry.EventVersionV2, At: c.stamp(), Kind: entry.EvUser, Entry: id, Detail: "person_merge", Patch: json.RawMessage(data)})
 	return id, nil
 }
 
@@ -937,6 +1220,7 @@ func (c *Curator) SplitPeople(id string) error {
 				moved++
 			}
 		}
+		e = s.Entries[eid]
 		if moved > 0 && len(e.Members) == 0 && !userTouched(e) && e.Part != people.PartAdvice {
 			c.setStatus(e, entry.Retired, "person split", "")
 		}
@@ -950,7 +1234,7 @@ func (c *Curator) SplitPeople(id string) error {
 		}
 	}
 	data, _ := json.Marshal(m.Persons)
-	c.event(entry.Event{At: c.stamp(), Kind: entry.EvUser, Entry: id, Detail: "person_split", Data: data})
+	c.event(entry.Event{V: entry.EventVersionV2, At: c.stamp(), Kind: entry.EvUser, Entry: id, Detail: "person_split", Patch: json.RawMessage(data)})
 	return nil
 }
 
@@ -974,6 +1258,56 @@ func (c *Curator) observeRhythm(ctx context.Context, today string) {
 		people.ObserveRhythm(s.Rhythm, d, c.contactUnits(us))
 		s.Cursors[rhythmCursor] = d
 	}
+}
+
+// observeRhythmUnlocked counts direct chats' rhythm day by day without holding c.St.Lock() across KB RPCs.
+func (c *Curator) observeRhythmUnlocked(ctx context.Context, today string, checkPause bool) error {
+	if c.Src == nil {
+		return nil
+	}
+	c.St.Lock()
+	cur := c.St.S.Cursors[rhythmCursor]
+	c.St.Unlock()
+	start := addDays(today, -contactsWarmup)
+	if cur != "" {
+		start = addDays(cur, 1)
+	}
+	for d := start; d <= today; d = addDays(d, 1) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if checkPause && c.BackgroundPaused() {
+			return ErrBackgroundPaused
+		}
+		us, err := c.unitsWhere(ctx, d, func(kind, id string) bool { return kind == "chats" })
+		if err != nil {
+			c.logf("rhythm %s: %v", d, err)
+			continue
+		}
+		cus := c.contactUnits(us)
+		c.St.Lock()
+		people.ObserveRhythm(c.St.S.Rhythm, d, cus)
+		c.St.S.Cursors[rhythmCursor] = d
+		c.St.Unlock()
+	}
+	return nil
+}
+
+// weeklyPeopleUnlocked runs S10_weekly_people (rhythm catch-up, Focus Roster card pass, person page proposals)
+// without holding c.St.Lock() during KB RPCs or model calls.
+func (c *Curator) weeklyPeopleUnlocked(ctx context.Context, m model.Model, days []string, k *known, run *store.Run, w *weeklyRunner) error {
+	today := days[len(days)-1]
+	if err := c.observeRhythmUnlocked(ctx, today, w != nil && !w.dry); err != nil {
+		return err
+	}
+	if err := c.runCardsUnlocked(ctx, m, today, run, w); err != nil {
+		return err
+	}
+	c.St.Lock()
+	c.proposePeopleWithKnown(today, k, nil, run)
+	run.Notes = append(run.Notes, c.peopleNotes(today, run)...)
+	c.St.Unlock()
+	return nil
 }
 
 // PeopleCatchUp counts the intersection list and the direct chats' rhythm for days already curated without them (a
@@ -1051,20 +1385,34 @@ func (c *Curator) peopleNotes(today string, run *store.Run) []string {
 // proposePeople proposes writing Focus Roster cards (non-LocalOnly) to their KB person pages as this extension's
 // sectioned person profile (facts, the user's own words, inferences, and commitments kept apart, every item with
 // where it comes from and explicit [转述 · 来自 <SpeakerName>] for third-party reports; profiles.go).
-// Per v0.5 §5.2, per-fact person_fact pin spam is retired because facts are already carried in person_card.Facts.
+// Per-fact person_fact pin spam is retired because facts are already carried in person_card.Facts.
 // K14 off writes nothing; K15 off leaves inferences out; K22 controls sensitive categories.
 func (c *Curator) proposePeople(ctx context.Context, today string, run *store.Run) {
+	c.proposePeopleWithKnown(today, nil, func() *known { return c.knownEntities(ctx) }, run)
+}
+
+// proposePeopleWithKnown proposes writing Focus Roster cards using pre-fetched known entities (zero RPCs when k != nil).
+func (c *Curator) proposePeopleWithKnown(today string, k *known, loadKnown func() *known, run *store.Run) {
 	s := c.St.S
 	c.ReleaseProfiles()
 	if !entry.On(s.Switches, entry.K14People) {
 		return
 	}
-	var k *known
 	seen := map[string]bool{}
-	in := c.cardInput(today)
+	var claimsAudit people.ClaimsFilterAudit
+	in, claimsOK := c.cardInputWithClaims(today, &claimsAudit)
+	if !claimsOK {
+		run.Counts["people_writeback_skipped_log_unreadable"]++
+		c.logf("propose people skipped: applicability-corrections.jsonl unreadable under claims_read=on (skipped=%d)", run.Counts["people_writeback_skipped_log_unreadable"])
+		return
+	}
+	if loader := s.NewColdPersonLoader(); loader != nil {
+		defer loader.Close()
+		in.ColdForPerson = loader.ForPerson
+	}
 	idx := people.NewCardIndex(in)
 	inferred := entry.On(s.Switches, entry.K15Inferred)
-	for _, ct := range people.FocusRoster(s.Contacts, c.Cfg.FocusLimit(), today) {
+	for _, ct := range people.FocusRoster(s.Contacts, c.Config().FocusLimit(), today) {
 		key := idx.Key(ct.Person)
 		if seen[key] {
 			continue
@@ -1081,8 +1429,11 @@ func (c *Curator) proposePeople(ctx context.Context, today string, run *store.Ru
 		prof, st := c.cardProfile(card, inferred)
 		run.Counts["profile_no_source"] += st.NoSource
 		run.Counts["profile_dropped"] += st.Dropped
+		if k == nil && loadKnown != nil {
+			k = loadKnown()
+		}
 		if k == nil {
-			k = c.knownEntities(ctx)
+			continue
 		}
 		var ids []string
 		for _, sec := range people.Sections {
@@ -1124,13 +1475,17 @@ func (c *Curator) proposePeople(ctx context.Context, today string, run *store.Ru
 			pr := c.propose("person_card", "人物画像写进人物页", detail, target, ch, ids, nil, needs)
 			if pr.Created == c.today() {
 				run.Counts["proposal_person_card"]++
-				for _, old := range s.Proposals {
-					if old != pr && old.Kind == "person_card" && old.Target == target && (old.Status == "pending" || old.Status == "blocked" || old.Status == "later") {
+				for _, old := range c.St.MutateProposals() {
+					if old.ID != pr.ID && old.Kind == "person_card" && old.Target == target && (old.Status == "pending" || old.Status == "blocked" || old.Status == "later") {
 						old.Status, old.Decided = "expired", c.today() // a newer card replaces it
 					}
 				}
 			}
 		}
+	}
+	if claimsAudit.Total > 0 {
+		run.Counts["people_claims_filtered"] += claimsAudit.Total
+		c.logf("propose people claims_read filtered=%d reasons=%v ids=%v", claimsAudit.Total, claimsAudit.ByReason, claimsAudit.ExcludedIDs)
 	}
 }
 
@@ -1311,7 +1666,7 @@ func (c *Curator) cardProfile(card *people.Card, inferred bool) (kbsrc.PersonPro
 			if views >= 3 {
 				break
 			}
-			q := strings.TrimSpace(ev.Quote)
+			q := strings.TrimSpace(s.QuoteOf(ev))
 			if !userSaid(ev) || q == "" || seen[norm.Q(q)] {
 				continue
 			}
@@ -1479,8 +1834,17 @@ func cardAsOf(card *people.Card) string {
 // caught up from the days given (no model), the card pass, and the person pages proposed. For a state curated before
 // the cards (a replay); the scheduled passes do the same within the daily and weekly runs.
 func (c *Curator) RunPeople(ctx context.Context, from, to string, dry bool) (*store.Run, error) {
+	if !dry {
+		c.runMu.Lock()
+		defer c.runMu.Unlock()
+	}
 	c.St.Lock()
 	defer c.St.Unlock()
+	releaseCold, cerr := c.holdCold()
+	if cerr != nil {
+		return nil, cerr
+	}
+	defer releaseCold()
 	run := &store.Run{ID: fmt.Sprintf("people-%s-%d", to, c.now().Unix()), Kind: "people", Period: to,
 		Started: c.stamp(), DryRun: dry, Counts: map[string]int{}}
 	if err := c.PeopleCatchUp(ctx, from, to); err != nil {

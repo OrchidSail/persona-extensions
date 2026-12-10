@@ -197,7 +197,7 @@ func TestSettleRootedAsksInsteadOfSleeping(t *testing.T) {
 	}
 }
 
-// v0.5 §2.4 & §7.2 item 3: Three-clock lifecycle tests (ClockGuardrail, ClockDeclaration, ClockEphemeral).
+// Three-clock lifecycle tests (ClockGuardrail, ClockDeclaration, ClockEphemeral).
 func TestSettleThreeClocks(t *testing.T) {
 	// Build 400 sequential active calendar days starting from 2025-01-01.
 	active400 := make([]string, 400)
@@ -237,7 +237,7 @@ func TestSettleThreeClocks(t *testing.T) {
 		Clock:       entry.ClockGuardrail,
 		Status:      entry.Stable,
 		Last:        active400[5],
-		Evidence:    []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/p1", Day: active400[5], Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfCorrection, Quote: "结论先查原始记录"}},
+		Evidence:    []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/p1", Day: active400[5], Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfCorrection, Quote: "浇水先摸盆土干湿"}},
 	}
 	if d, ask := Settle(st, guard, Tally{For: occ(active400[4], active400[5]), Days: []string{active400[4], active400[5]}}, active400[380]); d.Status != entry.Stable || ask {
 		t.Fatalf("ClockGuardrail quiet 375 active days: got status=%s ask=%v (%s), want stable/false", d.Status, ask, d.Why)
@@ -250,7 +250,7 @@ func TestSettleThreeClocks(t *testing.T) {
 		GuardrailExempt: true,
 		Status:          entry.Candidate,
 		Last:            active400[10],
-		Evidence:        []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/p1", Day: active400[10], Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement, Quote: "不要把理性追问当情绪不满"}},
+		Evidence:        []entry.Evidence{{Source: entry.SrcAssistant, Ref: "chats/p1", Day: active400[10], Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement, Quote: "不要把落叶的盆栽当成枯死"}},
 	}
 	if d, _ := Settle(st, singleGuard, Tally{For: occ(active400[10]), Days: []string{active400[10]}}, active400[380]); d.Status != entry.Stable {
 		t.Fatalf("ClockGuardrail single direct guardrail: got %s (%s), want stable", d.Status, d.Why)
@@ -282,7 +282,7 @@ func TestSettleThreeClocks(t *testing.T) {
 		Count:    1,
 		Last:     active400[5],
 		Leverage: &entry.Leverage{Reach: entry.ReachOneOff},
-		Evidence: []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/m1/s1", Day: active400[5], SessionClass: entry.SessionDirectHuman, Authority: entry.AuthDirectSelfStatement, Who: entry.WhoSelf, Role: "user", Quote: "负责推荐与效率工具方向"}},
+		Evidence: []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/m1/s1", Day: active400[5], SessionClass: entry.SessionDirectHuman, Authority: entry.AuthDirectSelfStatement, Who: entry.WhoSelf, Role: "user", Quote: "负责合成职责甲方向"}},
 	}
 	if entry.IsUnreliableOneOff(decl) {
 		t.Error("ClockDeclaration direct self-statement must NOT be filtered by IsUnreliableOneOff")
@@ -333,7 +333,7 @@ func TestSettleThreeClocks(t *testing.T) {
 		Facet:       entry.Tools,
 		Grain:       entry.Action,
 		MemoryClass: entry.ClassOpsRunbook,
-		Text:        "在 build-wsl 上执行 go test",
+		Text:        "在 host-a 上执行 go test",
 		Status:      entry.Stable,
 		Last:        active400[10],
 	}

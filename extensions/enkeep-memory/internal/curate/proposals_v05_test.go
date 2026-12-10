@@ -12,9 +12,9 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
-// Synthetic de-identified fixtures only.
+// Synthetic fixtures only.
 
-// Block 2 core test 3 (design §7.2): Tier 1 person_card safe auto-writeback works immediately after shadow mode
+// module core test 3: Tier 1 person_card safe auto-writeback works immediately after shadow mode
 // without hitting the legacy v[1] < 10 cold-start deadlock, with WAL + ReadProfile readback + Undo, and trips the
 // negative-feedback circuit breaker after 2 consecutive Undos (pausing further auto-apply until explicitly reset).
 func TestTier1PersonCardAutoWritebackAndCircuitBreaker(t *testing.T) {
@@ -135,11 +135,11 @@ func TestHighLeverageTier2ConfirmationsAndBatchAccept(t *testing.T) {
 	// Seed ledger with rules for guardrail_new, rule_promote_hard, and rule_reconcile.
 	ls := ledger.NewState()
 	rRule := ledger.Record(ls, ledger.ObservationEvent{
-		EntryID: "e-r1", Kind: ledger.KindRule, Text: "查证原始记录后再下结论",
+		EntryID: "e-r1", Kind: ledger.KindRule, Text: "翻松苗床之后再撒下种子",
 		Day: "2026-11-10", Origin: ledger.OriginSeedConfirmed, UserConfirmed: true,
 	}, "2026-11-10")
 	rGuard := ledger.Record(ls, ledger.ObservationEvent{
-		EntryID: "e-g1", Kind: ledger.KindGuardrail, Text: "不要把简洁回复解读为情绪不佳",
+		EntryID: "e-g1", Kind: ledger.KindGuardrail, Text: "不要把发黄的叶子当成缺水去浇",
 		Day: "2026-11-12", Origin: ledger.OriginExtracted,
 	}, "2026-11-12")
 	rHard := ledger.Record(ls, ledger.ObservationEvent{
@@ -157,8 +157,8 @@ func TestHighLeverageTier2ConfirmationsAndBatchAccept(t *testing.T) {
 	c.St.Lock()
 	eFact := &entry.Entry{
 		ID: "u-hyp-1", Facet: entry.Persona, Grain: entry.Class, Status: entry.Candidate,
-		Origin: entry.Seed, TrustLevel: entry.SeedTrustHypothesis, Text: "重视第一性原理拆解复杂问题",
-		Seed: &entry.SeedInfo{Source: "notes", ID: "p1", Kind: "fact", Text: "重视第一性原理拆解复杂问题"},
+		Origin: entry.Seed, TrustLevel: entry.SeedTrustHypothesis, Text: "每年清明前给院里的梨树剪枝",
+		Seed: &entry.SeedInfo{Source: "notes", ID: "p1", Kind: "fact", Text: "每年清明前给院里的梨树剪枝"},
 	}
 	c.St.S.Entries[eFact.ID] = eFact
 	eReject := &entry.Entry{
@@ -236,4 +236,76 @@ func TestHighLeverageTier2ConfirmationsAndBatchAccept(t *testing.T) {
 		t.Fatalf("proposal change mismatch: %+v %v", ch, err)
 	}
 	_ = store.Proposal{}
+}
+
+func TestRecordLedgerObservations_IgnoresRejectedFieldWithoutCorrectionType(t *testing.T) {
+	c, _ := newCurator(t, nil, "review")
+	c.St.Lock()
+	eRej := &entry.Entry{
+		ID:       "e-daily-rej",
+		Facet:    entry.Interaction,
+		Grain:    entry.Action,
+		Type:     "rule",
+		Text:     "Always dust flour off baking stones before preheating",
+		Rejected: "preheat dusty baking stones without brushing",
+		Status:   entry.Stable,
+		Origin:   entry.Behavior,
+		Scopes:   []entry.Scope{{Kind: entry.ScopeGlobal}},
+		First:    "2026-11-10",
+		Last:     "2026-11-10",
+		Evidence: []entry.Evidence{{
+			Source: entry.SrcAssistant,
+			Ref:    "chats/bakery-1",
+			Day:    "2026-11-10",
+			Role:   "user",
+			Who:    entry.WhoSelf,
+			Quote:  "Dust flour off baking stones before preheating",
+		}},
+	}
+	eCorr := &entry.Entry{
+		ID:     "e-daily-corr",
+		Facet:  entry.Interaction,
+		Grain:  entry.Action,
+		Type:   "correction",
+		Text:   "Never stack warm sourdough loaves inside sealed tins",
+		Status: entry.Stable,
+		Origin: entry.Behavior,
+		Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}},
+		First:  "2026-11-10",
+		Last:   "2026-11-10",
+		Evidence: []entry.Evidence{{
+			Source: entry.SrcAssistant,
+			Ref:    "chats/bakery-1",
+			Day:    "2026-11-10",
+			Role:   "user",
+			Who:    entry.WhoSelf,
+			Quote:  "Do not stack warm loaves in sealed tins",
+		}},
+	}
+	c.St.S.Entries[eRej.ID] = eRej
+	c.St.S.Entries[eCorr.ID] = eCorr
+
+	c.recordLedgerObservations(
+		&Unit{Ref: "chats/bakery-1", Day: "2026-11-10"},
+		nil,
+		nil,
+		map[string]bool{eRej.ID: true, eCorr.ID: true},
+		newRunT(),
+	)
+	refRej := c.St.S.Entries[eRej.ID].LedgerRef
+	refCorr := c.St.S.Entries[eCorr.ID].LedgerRef
+	c.St.Unlock()
+
+	ls, err := ledger.LoadState(c.St.Dir)
+	if err != nil {
+		t.Fatalf("load ledger: %v", err)
+	}
+	rRej := ls.Resolve(refRej)
+	if rRej == nil || rRej.ViolationCount != 0 || rRej.EvidenceCount != 1 {
+		t.Fatalf("non-correction daily observation with Rejected counted as violation: %+v", rRej)
+	}
+	rCorr := ls.Resolve(refCorr)
+	if rCorr == nil || rCorr.ViolationCount != 1 {
+		t.Fatalf("explicit correction daily observation did not record violation: %+v", rCorr)
+	}
 }

@@ -243,26 +243,26 @@ func TestMergedGroupCard(t *testing.T) {
 
 func TestCardFiltersEphemeralHRNoiseAndConsumesGraphMerges(t *testing.T) {
 	in := cardFixture()
-	in.Contacts["person:p1"].Name = "person:陈明"
-	in.Contacts["person:p2"] = &entry.Contact{Person: "person:p2", Name: "明", Ties: map[string]int{TieGroup: 2}, Score: 2}
+	in.Contacts["person:p1"].Name = "person:甲壹"
+	in.Contacts["person:p2"] = &entry.Contact{Person: "person:p2", Name: "壹", Ties: map[string]int{TieGroup: 2}, Score: 2}
 	in.Contacts["person:hr"] = &entry.Contact{Person: "person:hr", Name: "HR", Ties: map[string]int{TieDM: 2}, Score: 6}
-	in.GraphMerges = []entry.PersonMerge{{ID: "graph:n-p-1", Persons: []string{"person:p1", "person:p2"}, Name: "陈明"}}
+	in.GraphMerges = []entry.PersonMerge{{ID: "graph:n-p-1", Persons: []string{"person:p1", "person:p2"}, Name: "甲壹"}}
 	in.Entries["ep-call"] = &entry.Entry{
 		ID: "ep-call", Facet: entry.People, Grain: entry.Class, Person: "person:p1", Part: entry.PartFact,
-		Text: "约 11-24 17:30 call 对齐发布", Count: 1, First: "2026-11-24", Last: "2026-11-24",
+		Text: "约 01-02 10:00 call 核对果园排班", Count: 1, First: "2026-11-24", Last: "2026-11-24",
 	}
 	in.Entries["hr-noise"] = &entry.Entry{
 		ID: "hr-noise", Facet: entry.People, Grain: entry.Class, Person: "person:p1", Part: entry.PartFact,
-		Text: "和 HR 沟通了招聘进度和简历筛选", Count: 1, First: "2026-11-20", Last: "2026-11-20",
+		Text: "和 HR 沟通了果园暑期招聘进度和简历筛选", Count: 1, First: "2026-11-20", Last: "2026-11-20",
 	}
 	in.Entries["p2-fact"] = &entry.Entry{
 		ID: "p2-fact", Facet: entry.People, Grain: entry.Class, Person: "person:p2", Part: entry.PartFact, Type: "role",
-		Text: "负责 Alpha 核心服务架构", Count: 2, First: "2026-11-01", Last: "2026-11-15",
+		Text: "负责 Alpha 社区的周末市集", Count: 2, First: "2026-11-01", Last: "2026-11-15",
 	}
 
 	c := BuildCard(in, "person:p2")
-	if c.Name != "陈明" {
-		t.Errorf("canonical name = %q, want 陈明", c.Name)
+	if c.Name != "甲壹" {
+		t.Errorf("canonical name = %q, want 甲壹", c.Name)
 	}
 	if line(c, "ep-call") != nil {
 		t.Error("ephemeral call schedule should be filtered from durable card")
@@ -275,12 +275,12 @@ func TestCardFiltersEphemeralHRNoiseAndConsumesGraphMerges(t *testing.T) {
 	}
 	// Generic "HR" contact is filtered from Ranked and List; merged p1+p2 appears once.
 	list := List(in)
-	if len(list) != 1 || list[0].Name != "陈明" {
+	if len(list) != 1 || list[0].Name != "甲壹" {
 		t.Fatalf("List should exclude generic HR and merge p1+p2 once: %+v", list)
 	}
 }
 
-// v0.5 §7.2(2)(3)(4): Alias mentions aggregate onto one primary card, third-party mentions preserve
+// Verify alias mentions aggregate onto one primary card, third-party mentions preserve
 // [转述 · 来自 <SpeakerName>] across Card/RenderPage/ExportPersonPortraits, and deep dims + PortraitSummary export cleanly.
 func TestV05AliasAggregationReportedProvenanceAndDualExport(t *testing.T) {
 	contacts := map[string]*entry.Contact{
@@ -298,68 +298,68 @@ func TestV05AliasAggregationReportedProvenanceAndDualExport(t *testing.T) {
 		// First-hand fact filed under primary ID (spoken by p1 themself, even with AuthReportedByOther from speaker.Resolve).
 		"f-own": {
 			ID: "f-own", Facet: entry.People, Grain: entry.Class, Person: "person:p1",
-			Part: entry.PartFact, Type: "role", Text: "负责 project-x 核心存储链路架构演进", Count: 3,
+			Part: entry.PartFact, Type: "role", Text: "负责 project-x 社区花园的浇水排班", Count: 3,
 			First: "2026-11-01", Last: "2026-11-25",
 			Evidence: []entry.Evidence{{
 				Source: entry.SrcChat, Ref: "chats/g1", Day: "2026-11-25", N: 2,
 				Who: "person:p1", Speaker: "person-alpha", Authority: entry.AuthReportedByOther, ReportedBy: "person-alpha",
-				Quote: "核心存储链路这边我来盯",
+				Quote: "社区花园这边我来盯",
 			}},
 		},
 		// Fact filed under bound alias ("甲代号") reported by third party person-beta via AuthReportedByOther + ReportedBy!
 		"f-alias-reported": {
 			ID: "f-alias-reported", Facet: entry.People, Grain: entry.Class, Person: "甲代号",
-			Part: entry.PartFact, Type: "shared_focus", Text: "下季度牵头评测体系升级", Count: 1,
+			Part: entry.PartFact, Type: "shared_focus", Text: "下季度牵头果园灌溉改造", Count: 1,
 			First: "2026-11-26", Last: "2026-11-26",
 			Evidence: []entry.Evidence{{
 				Source: entry.SrcChat, Ref: "chats/g2", Day: "2026-11-26", N: 5,
 				Who: "person:p2", Speaker: "person-beta", Authority: entry.AuthReportedByOther, ReportedBy: "person-beta",
-				Quote: "听说甲代号下季度要牵头评测体系升级",
+				Quote: "听说甲代号下季度要牵头果园灌溉改造",
 			}},
 		},
 		// Deep inferred dimension: decision_style (reported by person-beta).
 		"inf-decision": {
 			ID: "inf-decision", Facet: entry.People, Grain: entry.Class, Person: "person:p1",
 			Part: entry.PartInferred, Inferred: true, Type: "decision_style",
-			Text: "审批资源时重点看基线利用率和回滚预案", Count: 2,
+			Text: "挑选果苗时重点看根系长度和嫁接记录", Count: 2,
 			First: "2026-11-15", Last: "2026-11-27",
 			Evidence: []entry.Evidence{{
 				Source: entry.SrcChat, Ref: "chats/g3", Day: "2026-11-27", N: 9,
 				Who: "person:p2", Speaker: "person-beta", Reported: true, ReportedBy: "person-beta",
-				Quote: "person-alpha 拍板前一定会追问利用率和回滚预案",
+				Quote: "person-alpha 挑果苗前一定会追问根系和嫁接记录",
 			}},
 		},
 		// Deep inferred dimension: how_to_collaborate (first-hand).
 		"inf-collab": {
 			ID: "inf-collab", Facet: entry.People, Grain: entry.Class, Person: "AliasAlpha",
 			Part: entry.PartInferred, Inferred: true, Type: "how_to_collaborate",
-			Text: "提方案时先给问题定义与两套备选方案最容易对齐", Count: 3,
+			Text: "嫁接苹果苗时先削斜面再绑两道麻绳最容易成活", Count: 3,
 			First: "2026-11-10", Last: "2026-11-28",
 			Evidence: []entry.Evidence{{
 				Source: entry.SrcChat, Ref: "chats/dm1", Day: "2026-11-28", N: 3,
-				Who: "person:p1", Speaker: "person-alpha", Quote: "先说问题定义和两个备选方案吧",
+				Who: "person:p1", Speaker: "person-alpha", Quote: "先削斜面再绑两道麻绳吧",
 			}},
 		},
 		// User evaluation.
 		"ue-1": {
 			ID: "ue-1", Facet: entry.People, Grain: entry.Class, Person: "person:p1",
-			Part: entry.PartUserEval, Type: "reliability", Text: "执行稳健可靠", Count: 1,
+			Part: entry.PartUserEval, Type: "reliability", Text: "修枝手法稳当", Count: 1,
 			First: "2026-11-20", Last: "2026-11-20",
 			Evidence: []entry.Evidence{{
 				Source: entry.SrcAssistant, Ref: "chats/persona-1", Day: "2026-11-20", N: 4,
-				Who: entry.WhoSelf, Quote: "person-alpha 做事很稳",
+				Who: entry.WhoSelf, Quote: "person-alpha 修枝很稳",
 			}},
 		},
 		// Neutral advice.
 		"adv-1": {
 			ID: "adv-1", Facet: entry.People, Grain: entry.Class, Person: "person:p1",
-			Part: PartAdvice, Inferred: true, Text: "对齐评审前先附基线数据与备选方案。",
+			Part: PartAdvice, Inferred: true, Text: "去苗圃前先带上根系照片与备选品种。",
 		},
 		// Portrait summary.
 		"ps-1": {
 			ID: "ps-1", Facet: entry.People, Grain: entry.Abstract, Person: "person:p1",
 			Part: PartPortraitSummary, Inferred: true, Type: "portrait_summary",
-			Text: "project-x 核心存储链路负责人，与用户在评测体系升级上有共同关注。拍板看重利用率与回滚预案，提方案先给问题定义与备选更容易对齐。",
+			Text: "project-x 社区花园浇水排班负责人，与用户在果园灌溉改造上有共同关注。挑果苗看重根系与嫁接记录，嫁接先削斜面再绑麻绳更容易成活。",
 		},
 	}
 
@@ -403,10 +403,10 @@ func TestV05AliasAggregationReportedProvenanceAndDualExport(t *testing.T) {
 		t.Fatalf("RenderPage missing PortraitSummary section:\n%s", page.Summary)
 	}
 
-	// ExportPersonPortraits dual-channel check.
-	exports := ExportPersonPortraits(in, 1, "zh-Hans")
+	// ExportPersonPortraitsWithIndex dual-channel check.
+	exports := ExportPersonPortraitsWithIndex(NewCardIndex(in), 1, "zh-Hans")
 	if len(exports) != 1 || exports[0].Person != "person:p1" {
-		t.Fatalf("ExportPersonPortraits = %+v, want 1 Focus export for person:p1", exports)
+		t.Fatalf("ExportPersonPortraitsWithIndex = %+v, want 1 Focus export for person:p1", exports)
 	}
 	exp := exports[0]
 	for _, wantSub := range []string{"person-alpha", "AliasAlpha", "甲代号"} {
@@ -426,7 +426,7 @@ func TestV05AliasAggregationReportedProvenanceAndDualExport(t *testing.T) {
 	if len(exp.ReportedMentions) != 2 || !strings.Contains(exp.ReportedMentions[0], "[转述 · 来自 person-beta]") {
 		t.Errorf("Export.ReportedMentions missing explicit attribution: %v", exp.ReportedMentions)
 	}
-	if len(exp.UserEvals) != 1 || !strings.Contains(exp.UserEvals[0], "person-alpha 做事很稳") {
+	if len(exp.UserEvals) != 1 || !strings.Contains(exp.UserEvals[0], "person-alpha 修枝很稳") {
 		t.Errorf("Export.UserEvals unexpected: %v", exp.UserEvals)
 	}
 }

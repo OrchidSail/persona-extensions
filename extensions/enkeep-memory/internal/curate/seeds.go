@@ -21,7 +21,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
 )
 
-// Seeds (unified memory design v2 §11.2; seed-import design): the user's own profile and rules confirmed elsewhere
+// Seeds: the user's own profile and rules confirmed elsewhere
 // (another assistant's memory, a notes file, a profile platform) imported as a source of their own. A user with none
 // does nothing and has none: this source is then simply empty. The source's switch (K21) is on by default, the
 // user's call.
@@ -47,7 +47,7 @@ type SeedFormat struct {
 	Items  []SeedItem `json:"items"`
 }
 
-// SeedItem is one item of the general format (v0.5 two-tier controlled seed protocol, design §3.1).
+// SeedItem is one item of the general import format (v0.5 two-tier controlled seed protocol).
 type SeedItem struct {
 	ID   string `json:"id"`   // the item's id at the source (an import of the same source again updates it)
 	Kind string `json:"kind"` // rule | guardrail | preference | fact | person_note
@@ -122,7 +122,7 @@ const (
 )
 
 // seedLabelRules maps a seed's explicit source category label for non-work facets (persona/world).
-// Payload sensitivity is handled uniformly by entry.PayloadCategories (0.4.0 §1.6).
+// Payload sensitivity is handled uniformly by entry.PayloadCategories.
 var seedLabelRules = []struct {
 	cat   string
 	label *regexp.Regexp
@@ -134,7 +134,7 @@ var seedLabelRules = []struct {
 	{entry.CatLegalID, regexp.MustCompile(`(?i)证件|法律|legal|identity`)},
 }
 
-// seedCats computes an imported seed's categories under Payload-First (0.4.0 §1.6): always applies
+// seedCats computes an imported seed's categories under Payload-First sensitivity: always applies
 // entry.PayloadCategories(facet, it.Text); source sensitive/category labels are added only for non-work facets.
 func seedCats(facet entry.Facet, it SeedItem) []string {
 	var out []string
@@ -314,6 +314,11 @@ func (c *Curator) ImportSeeds(ctx context.Context, f SeedFormat, apply bool, wai
 		return r, ErrBusy
 	}
 	defer c.St.Unlock()
+	releaseCold, cerr := c.holdCold()
+	if cerr != nil {
+		return r, cerr
+	}
+	defer releaseCold()
 	s := c.St.S
 	now := c.stamp()
 	today := c.today()
@@ -348,6 +353,7 @@ func (c *Curator) ImportSeeds(ctx context.Context, f SeedFormat, apply bool, wai
 				r.Same++
 				ruleID := old.LedgerRef
 				if apply {
+					old = c.mutateEntry(old.ID)
 					tagSeed(old, x.cats)
 					if ruleID == "" && (it.Kind == "rule" || it.Kind == "guardrail") {
 						ruleID = absorbIntoLedger(old, x)
@@ -360,6 +366,7 @@ func (c *Curator) ImportSeeds(ctx context.Context, f SeedFormat, apply bool, wai
 			r.Updated++
 			ruleID := old.LedgerRef
 			if apply {
+				old = c.mutateEntry(old.ID)
 				c.updateSeed(old, it, x.sc, x.cats, x.trustLevel, now, today)
 				tagSeed(old, x.cats)
 				if it.Kind == "rule" || it.Kind == "guardrail" {
@@ -395,6 +402,7 @@ func (c *Curator) ImportSeeds(ctx context.Context, f SeedFormat, apply bool, wai
 				r.Merged++
 				ruleID := t.LedgerRef
 				if apply {
+					t = c.mutateEntry(t.ID)
 					tagSeed(t, x.cats)
 					if !isHyp && (it.Kind == "rule" || it.Kind == "guardrail") {
 						ruleID = absorbIntoLedger(t, x)
@@ -402,7 +410,7 @@ func (c *Curator) ImportSeeds(ctx context.Context, f SeedFormat, apply bool, wai
 					if !slices.Contains(t.Flags, seedMark(f.Source, it.ID)) {
 						t.Flags = appendFlag(t.Flags, seedMark(f.Source, it.ID))
 						t.Updated = now
-						c.commit(entry.EvUser, t, "", "seed confirmed: "+f.Source, "")
+						c.commitFullAt(entry.EvUser, t, "", "seed confirmed: "+f.Source, "", now)
 					}
 				}
 				r.Items = append(r.Items, SeedOutcome{ID: it.ID, Outcome: "merged", Facet: string(x.facet), Entry: t.ID,
@@ -413,6 +421,9 @@ func (c *Curator) ImportSeeds(ctx context.Context, f SeedFormat, apply bool, wai
 		r.New++
 		personID := ""
 		if it.Kind == "person_note" {
+			if apply {
+				c.St.MutateContacts()
+			}
 			personID = resolveSeedPerson(s, it.TargetPerson, today, apply)
 		}
 		e := seedNew(f.Source, it, x.facet, x.sc, x.cats, x.trustLevel, personID, now, today)
@@ -422,8 +433,8 @@ func (c *Curator) ImportSeeds(ctx context.Context, f SeedFormat, apply bool, wai
 			if it.Kind == "rule" || it.Kind == "guardrail" {
 				ruleID = absorbIntoLedger(e, x)
 			}
-			s.Entries[e.ID] = e
-			c.commit(entry.EvCreate, e, "", "seed: "+f.Source, "")
+			c.putNewEntry(e)
+			c.commitFullAt(entry.EvCreate, e, "", "seed: "+f.Source, "", now)
 			if isHyp {
 				c.proposeSeedHypothesis(e, ruleID, it, today)
 			}
@@ -446,7 +457,7 @@ func (c *Curator) ImportSeeds(ctx context.Context, f SeedFormat, apply bool, wai
 }
 
 // resolveSeedPerson finds an existing contact matching target (by ID or name) or creates a LocalOnly Focus contact
-// when apply is true (v0.5 §3.1 person_note support).
+// when apply is true (person_note support).
 func resolveSeedPerson(s *store.State, target, day string, apply bool) string {
 	target = strings.TrimSpace(target)
 	if target == "" {
@@ -581,22 +592,23 @@ func seedNew(source string, it SeedItem, f entry.Facet, sc []entry.Scope, cats [
 		flags = appendFlag(flags, "provenance:"+it.Provenance)
 	}
 	e := &entry.Entry{
-		Facet:         f,
-		Grain:         entry.Class,
-		Type:          typ,
-		Text:          it.Text,
-		Person:        personID,
-		Domain:        domain,
-		Scopes:        sc,
-		Impact:        entry.Impact{Moment: moment, Action: it.Text},
-		Status:        entry.Candidate,
-		StatusAt:      now,
-		Origin:        entry.Seed,
-		OriginVersion: SeedSensitivePrompt,
-		Updated:       now,
-		Flags:         flags,
-		TrustLevel:    trustLevel,
-		Clock:         entry.ClockEphemeral,
+		Facet:          f,
+		Grain:          entry.Class,
+		Type:           typ,
+		Text:           it.Text,
+		Person:         personID,
+		Domain:         domain,
+		Scopes:         sc,
+		ScopeDefaulted: strings.TrimSpace(it.Scope) == "" && hasGlobalScope(sc),
+		Impact:         entry.Impact{Moment: moment, Action: it.Text},
+		Status:         entry.Candidate,
+		StatusAt:       now,
+		Origin:         entry.Seed,
+		OriginVersion:  SeedSensitivePrompt,
+		Updated:        now,
+		Flags:          flags,
+		TrustLevel:     trustLevel,
+		Clock:          entry.ClockEphemeral,
 		Seed: &entry.SeedInfo{
 			Source:    source,
 			ID:        it.ID,
@@ -648,6 +660,7 @@ func seedNew(source string, it SeedItem, f entry.Facet, sc []entry.Scope, cats [
 		}}
 		e.Verdicts = []entry.Verdict{{Mark: "right", At: now, By: "user", Note: seedMark(source, it.ID)}}
 		recountOwn(e)
+		initNewEntryClaims(e)
 	}
 	e.ID = EntryID(f, entry.Class, it.Text, personID)
 	return e
@@ -657,8 +670,15 @@ func seedNew(source string, it SeedItem, f entry.Facet, sc []entry.Scope, cats [
 // (Shown); the seed's own text follows the source.
 func (c *Curator) updateSeed(e *entry.Entry, it SeedItem, sc []entry.Scope, cats []string, trustLevel, now, today string) {
 	isHyp := trustLevel == entry.SeedTrustHypothesis
+	hadPrior := e.Claims != nil || len(e.Evidence) > 0 || e.Count > 0
+	var claimsBase *entry.Claims
+	var claimsSkip bool
+	if !isHyp && hadPrior {
+		claimsBase, _, claimsSkip = prepareHostClaimsForMutation(e, c.claimsReread)
+	}
 	e.Text, e.Impact.Action = it.Text, it.Text
 	e.Scopes = sc
+	e.ScopeDefaulted = strings.TrimSpace(it.Scope) == "" && hasGlobalScope(sc)
 	e.TrustLevel = trustLevel
 	e.Seed.Text, e.Seed.Hard, e.Seed.Category, e.Seed.Confirmed = it.Text, it.Hard && !isHyp, it.Category, it.Confirmed
 	e.Seed.Effective, e.Seed.Expiring, e.Seed.Imported = it.Effective, it.Expiring, now
@@ -678,6 +698,7 @@ func (c *Curator) updateSeed(e *entry.Entry, it SeedItem, sc []entry.Scope, cats
 		} else {
 			e.Clock = entry.ClockDeclaration
 		}
+		seedUnit := "seed/" + e.Seed.Source + "/" + it.ID
 		if len(e.Evidence) == 0 {
 			day := strings.TrimSpace(it.Confirmed)
 			if day == "" {
@@ -685,7 +706,7 @@ func (c *Curator) updateSeed(e *entry.Entry, it SeedItem, sc []entry.Scope, cats
 			}
 			e.Evidence = []entry.Evidence{{
 				Source:    "seed",
-				Ref:       "seed/" + e.Seed.Source + "/" + it.ID,
+				Ref:       seedUnit,
 				Day:       day,
 				Who:       entry.WhoSelf,
 				Role:      voice.RoleUser,
@@ -693,6 +714,39 @@ func (c *Curator) updateSeed(e *entry.Entry, it SeedItem, sc []entry.Scope, cats
 				Authority: entry.AuthUserConfirmedSeed,
 			}}
 			recountOwn(e)
+		}
+		if !claimsSkip {
+			if claimsBase == nil && hadPrior {
+				// Freezing pre-existing host failed (out-of-domain legacy field): keep Claims=nil for legacy fallback.
+			} else if claimsBase == nil {
+				seedEv := filterEvidenceByUnit(e.Evidence, seedUnit)
+				obsList, rejected := buildClaimObservationsForEvidence(e, seedEv)
+				if rejected {
+					cl := entry.NewClaims()
+					cl.Reject()
+					e.Claims = cl
+				} else if len(obsList) > 0 {
+					cl := entry.NewClaims()
+					for _, obs := range obsList {
+						_, _ = cl.Observe(obs)
+					}
+					cl.SetSeen(e.Evidence)
+					e.Claims = cl
+				}
+			} else {
+				seedEv := filterEvidenceByUnit(e.Evidence, seedUnit)
+				_, _ = claimsBase.ForgetUnit(seedUnit)
+				obsList, rejected := buildClaimObservationsForEvidence(e, seedEv)
+				if rejected {
+					claimsBase.Reject()
+				} else {
+					for _, obs := range obsList {
+						_, _ = claimsBase.Observe(obs)
+					}
+					claimsBase.SetSeen(e.Evidence)
+				}
+				e.Claims = claimsBase
+			}
 		}
 	}
 	e.Updated = now

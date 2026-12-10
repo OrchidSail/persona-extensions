@@ -538,7 +538,7 @@ func (a *app) entryPage(t tr, st *store.State, id string) *wire.View {
 		wire.Section{Title: t.s("分类", "Categories"), Footer: t.s("带分类的条目按场景用；只有你能去掉分类。", "Entries in a category are used by scene; only you can take a category off."), Items: cats},
 		wire.Section{Title: t.s("对不对", "Is it right?"), Footer: t.s("点「不对」立刻撤出出口，记成反例。", "\"Wrong\" withdraws it from every exit at once and keeps it as a counter-example."),
 			Items: []wire.Component{verdictSeg(t, "m:"+e.ID, lastMark(e.Verdicts), false)}})
-	v.Sections = append(v.Sections, wire.Section{Title: t.s("出处", "Evidence"), Items: evidenceRows(t, entryEvidence(st, e))})
+	v.Sections = append(v.Sections, wire.Section{Title: t.s("出处", "Evidence"), Items: evidenceRows(t, st, entryEvidence(st, e))})
 	if len(e.Counters) > 0 {
 		var items []wire.Component
 		for i, id := range e.Counters {
@@ -570,7 +570,7 @@ func (a *app) entryPage(t tr, st *store.State, id string) *wire.View {
 	return v
 }
 
-func evidenceRows(t tr, ev []entry.Evidence) []wire.Component {
+func evidenceRows(t tr, st *store.State, ev []entry.Evidence) []wire.Component {
 	var out []wire.Component
 	for i, x := range ev {
 		if i >= 12 {
@@ -587,7 +587,7 @@ func evidenceRows(t tr, ev []entry.Evidence) []wire.Component {
 		if x.Reported {
 			sub += t.s(" · 转述（别人说起的）", " · reported (someone else speaking of them)")
 		}
-		out = append(out, row("「"+short(x.Quote, 120)+"」", sub, nil, nil))
+		out = append(out, row("「"+short(st.QuoteOf(x), 120)+"」", sub, nil, nil))
 	}
 	if len(out) == 0 {
 		out = append(out, secondary(t.s("没有原话", "No quote")))
@@ -654,6 +654,7 @@ func evidenceCount(es []*entry.Entry) int {
 const fewEvidence = 3
 
 // peopleCardInput builds a read-only people.Input from the current snapshot state.
+// Extension UI intentionally leaves ClaimsSource nil so the user always views all of their own data.
 func (a *app) peopleCardInput(st *store.State, today string) people.Input {
 	in := people.Input{
 		Entries:     st.Entries,
@@ -662,6 +663,7 @@ func (a *app) peopleCardInput(st *store.State, today string) people.Input {
 		GraphMerges: graph.PersonMergesFromGraph(st),
 		Switches:    st.Switches,
 		Rhythm:      st.Rhythm,
+		QuoteOf:     st.QuoteOf,
 		Today:       today,
 		Names: func(p string) string {
 			if ct := st.Contacts[p]; ct != nil && ct.Name != "" {
@@ -669,8 +671,10 @@ func (a *app) peopleCardInput(st *store.State, today string) people.Input {
 			}
 			return strings.TrimPrefix(p, "person:")
 		},
-		Due:     map[string]bool{},
-		Overdue: map[string]bool{},
+		Due:           map[string]bool{},
+		Overdue:       map[string]bool{},
+		ColdForPerson: st.ColdEntriesForPerson,
+		ColdEntryByID: st.ColdEntryByID,
 	}
 	for _, e := range st.Entries {
 		if e == nil || !e.Live() || e.Commitment == nil || e.Commitment.Done != "" {
@@ -790,15 +794,21 @@ func (a *app) peopleTab(t tr, st *store.State, s page) ([]wire.Section, *wire.Se
 	tripped := false
 	breakerWarn := ""
 	if a.c != nil {
-		focusLimit = a.c.Cfg.FocusLimit()
-		autoEnabled = slices.Contains(a.c.Cfg.AutoApplyKinds, "person_card")
+		cfg := a.cfg()
+		focusLimit = cfg.FocusLimit()
+		autoEnabled = slices.Contains(cfg.AutoApplyKinds, "person_card")
 		tripped = a.c.AutoApplyTripped("person_card")
 		if tripped {
 			breakerWarn = a.c.AutoApplyBreakerWarning("person_card")
 		}
 	}
 
+	// Intentionally unfiltered under claims_read=on: extension UI displays the user's own data.
 	in := a.peopleCardInput(st, today)
+	if loader := st.NewColdPersonLoader(); loader != nil {
+		defer loader.Close()
+		in.ColdForPerson = loader.ForPerson
+	}
 	idx := people.NewCardIndex(in)
 	focusList := people.FocusRoster(st.Contacts, focusLimit, today)
 	allRanked := people.Ranked(st.Contacts)
@@ -1088,7 +1098,7 @@ func (a *app) peopleManagePage(t tr, st *store.State) *wire.View {
 	return v
 }
 
-// formatReportedAttribution formats the mandatory v0.5 §5.2 attribution tag:
+// formatReportedAttribution formats the mandatory reported-speech attribution tag:
 // "[转述 · 来自 <说话人> · <来源> <日期>]" (EN: "[Reported · from <Speaker> · <Source> <Date>]").
 func formatReportedAttribution(t tr, st *store.State, e *entry.Entry) string {
 	if e == nil {
@@ -1168,6 +1178,7 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 	if today == "" && a.c != nil {
 		today = a.localDay()
 	}
+	// Intentionally unfiltered under claims_read=on: extension UI displays the user's own data.
 	in := a.peopleCardInput(st, today)
 	card := people.BuildCard(in, who)
 	persons := []string{who}
@@ -1187,11 +1198,11 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 	}
 	v := &wire.View{Title: title}
 
-	// ---- Block 1: Head card ----
+	// ---- Head card ----
 	var head []wire.Component
 	focusLimit := people.DefaultFocusLimit
 	if a.c != nil {
-		focusLimit = a.c.Cfg.FocusLimit()
+		focusLimit = a.cfg().FocusLimit()
 	}
 	isFocus := false
 	for _, ct := range people.FocusRoster(st.Contacts, focusLimit, today) {
@@ -1261,7 +1272,7 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 	)
 	v.Sections = append(v.Sections, wire.Section{Title: t.s("人物档案与写回状态", "Profile & KB writeback status"), Items: head})
 
-	// ---- Block 2: Comprehensive 2–4 sentence portrait summary ----
+	// ---- Comprehensive 2–4 sentence portrait summary ----
 	summary := ""
 	if card != nil {
 		summary = strings.TrimSpace(card.PortraitSummary)
@@ -1290,7 +1301,7 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 	budget := maxCardRows
 	var reported []*entry.Entry
 
-	// Helper to collect rows for a slice of parts while separating ReportedOnly entries into Block 7.
+	// Helper to collect rows for a slice of parts while separating ReportedOnly entries into their own section.
 	collectPartRows := func(part string) []wire.Component {
 		var items []wire.Component
 		if part == entry.PartInferred && !entry.On(st.Switches, entry.K15Inferred) {
@@ -1346,13 +1357,13 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 		return items
 	}
 
-	// ---- Block 3: Facts, identity, relation & shared focus ----
+	// ---- Facts, identity, relation & shared focus ----
 	v.Sections = append(v.Sections, wire.Section{
 		Title: t.s("事实 · 身份关系与共同事项", "Facts · identity, relation & shared focus"),
 		Items: collectPartRows(entry.PartFact),
 	})
 
-	// ---- Block 4: Communication & decision style (Inferred profile · for reference only) ----
+	// ---- Communication & decision style (Inferred profile · for reference only) ----
 	v.Sections = append(v.Sections, wire.Section{
 		Title: t.s("推断的侧写 · 沟通与决策风格（仅供参考）", "Inferred profile · communication & decision style (for reference only)"),
 		Footer: t.s("一律标「仅供参考」并附证据数；不构成客观定论，也不直接发给对方。",
@@ -1360,13 +1371,13 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 		Items: collectPartRows(entry.PartInferred),
 	})
 
-	// ---- Block 5: My own words about them ----
+	// ---- My own words about them ----
 	v.Sections = append(v.Sections, wire.Section{
 		Title: t.s("我的原话评价", "What you said about them (your words)"),
 		Items: collectPartRows(entry.PartUserEval),
 	})
 
-	// ---- Block 6: Bidirectional commitments ----
+	// ---- Bidirectional commitments ----
 	v.Sections = append(v.Sections, wire.Section{
 		Title: t.s("双向承诺", "Commitments"),
 		Footer: t.s("到期前进周报；过期没完成证据的标「可能逾期」，不自动关。",
@@ -1374,7 +1385,7 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 		Items: collectPartRows(entry.PartCommitment),
 	})
 
-	// ---- Block 7: Independent reported-mentions section (mandatory speaker/source/date attribution) ----
+	// ---- Independent reported-mentions section (mandatory speaker/source/date attribution) ----
 	if len(reported) > 0 && s.Show != "reported" {
 		p := s
 		p.Show = "reported"
