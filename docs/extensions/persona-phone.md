@@ -48,6 +48,7 @@ What a task shows on the phone (the status overlay's progress lines, the reason 
 - Phone-side gates are configured only on the phone and are read only here: verification-code auto-fill from notifications, blocking real payments, and always handing biometric prompts, graphic captchas and system PIN screens to the user. A step that hits a gate pauses the task as `waiting_on_phone`; it resumes only from the phone, never from a remote answer.
 - Goals and planned actions that carry a URI scheme or deep link are refused; the planner navigates by normal taps.
 - Verification codes are filled on the phone and redacted from task answers, events and exports.
+- While a verification code it handed out is on screen, the phone covers the code on a screenshot (`screenshot_redacted`) or leaves the screenshot out (`screenshot_omitted_reason`, for example `verification_code_on_screen`; nwverse/persona#29487, #29535). The task's model and `personaphone_screenshot` are then told that there is no screenshot this time and why, and to judge from the accessibility tree only; a covered screenshot comes with a note that the code was covered.
 
 ## Configuration
 
